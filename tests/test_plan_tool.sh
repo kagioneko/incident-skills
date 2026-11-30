@@ -85,6 +85,18 @@ expect_fail "modified file named '-' rejected"  bash "$PT" verify dash.json --pl
 printf 'echo evil\n' >> ./--help
 expect_fail "modified file named '--help' rejected" bash "$PT" verify dash.json --plan-id "$DID" --rollback --help < /dev/null
 rm -f ./- ./--help
+# プランのファイル名が "-" でも、標準入力ではなくそのファイルを読むこと
+cp plan.json ./-
+REF="$(bash "$PT" id plan.json)"
+if [ "$(printf '{}\n' | bash "$PT" id -)" = "$REF" ]; then ok "id reads the file named '-'"; else ng "id read stdin for '-'"; fi
+if [ "$(printf '{}\n' | bash "$PT" rules - | grep -c "^'ip")" = "$(jq '.plan.rules|length' plan.json)" ]; then ok "rules reads the file named '-'"; else ng "rules read stdin for '-'"; fi
+printf '{}\n' | bash "$PT" seal - --exec apply.sh --rollback rollback.sh >/dev/null 2>&1
+if [ "$(jq -s 'length == 1 and (.[0].plan.rules | length) > 0' ./-)" = "true" ]; then ok "seal keeps the file named '-' intact"; else ng "seal corrupted the file named '-'"; fi
+rm -f ./-
+# 記録されたハッシュの末尾に改行があっても拒否すること
+jq --arg h "$(jq -r '.plan.execution_bundle_sha256' plan.json)" '.plan.execution_bundle_sha256=($h + "\n")' plan.json > nlhash.json
+expect_fail "recorded hash with trailing newline rejected" bash "$PT" verify nlhash.json --plan-id "$(bash "$PT" id nlhash.json)" --exec apply.sh
+
 # 記録されたハッシュが SHA-256 の形式でなければ拒否すること
 jq '.plan.execution_bundle_sha256="not-a-hash"' plan.json > badhash.json
 expect_fail "malformed recorded hash rejected" bash "$PT" verify badhash.json --plan-id "$(bash "$PT" id badhash.json)" --exec apply.sh
@@ -200,6 +212,10 @@ done
 # 正しい組み合わせは受理
 printf '{"plan":{"rules":[{"chain":"FORWARD","interface_in":"eth0","interface_out":"eth1","action":"DROP"},{"chain":"IR_IN","hook":"INPUT","interface_in":"lo","action":"RETURN"}]}}' > dir.json
 if [ "$(bash "$PT" rules dir.json | grep -c "^'ip")" = "2" ]; then ok "consistent chain/interface accepted"; else ng "consistent chain/interface rejected"; fi
+
+# ポートは整数の十進表記で出力すること（22.0 → 22、1e3 → 1000）
+printf '{"plan":{"rules":[{"chain":"C","protocol":"tcp","destination_port":22.0,"action":"ACCEPT"},{"chain":"C","protocol":"tcp","destination_port":1e3,"action":"ACCEPT"}]}}' > port.json
+if [ "$(bash "$PT" rules port.json | grep -o "'--dport' '[^']*'" | tr '\n' ' ')" = "'--dport' '22' '--dport' '1000' " ]; then ok "ports normalized to integers"; else ng "ports not normalized: $(bash "$PT" rules port.json | grep -o "'--dport' '[^']*'")"; fi
 
 # rules が配列でなければ拒否すること
 printf '{"plan":{"rules":false}}' > rf.json

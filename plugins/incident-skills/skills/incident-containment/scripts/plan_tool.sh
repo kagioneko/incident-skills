@@ -65,6 +65,14 @@ JQ_LIB='
 # 入力は「JSON 文書がちょうど1つ」でなければならない。
 #   jq は複数の文書を順に処理し、前の文書のエラーを後の文書の成功で上書きするため、
 #   2つ目以降を混ぜると検証を素通りしたり、途中までの出力が成功扱いになったりする。
+# "-" や "-x" で始まるパスは、jq に標準入力やオプションと解釈されないよう ./ を付ける
+safe_path() {
+    case "$1" in
+        -*) printf './%s' "$1" ;;
+        *)  printf '%s' "$1" ;;
+    esac
+}
+
 single_doc() {
     [ -f "${1:-}" ] || die "plan.json がありません: ${1:-}"
     [ "$(jq -s 'length' "$1" 2>/dev/null)" = "1" ] \
@@ -98,11 +106,11 @@ trap '[ -n "$SNAP" ] && rm -f "$SNAP"' EXIT
 
 cmd_id() {
     [ -f "${1:-}" ] || die "plan.json がありません"
-    plan_id "$1"
+    plan_id "$(safe_path "$1")"
 }
 
 cmd_seal() {
-    local pj="$1"; shift
+    local pj; pj="$(safe_path "${1:-}")"; shift
     local ex="" rb=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -122,6 +130,12 @@ cmd_seal() {
             "$pj" > "$tmp"; then
         rm -f "$tmp"; die "plan の更新に失敗しました"
     fi
+    # 置き換える前に、書き出した内容が「JSON 1文書でハッシュが入っている」ことを確かめる
+    if ! [ "$(jq -s --arg e "$eh" --arg r "$rh" \
+              'length == 1 and .[0].plan.execution_bundle_sha256 == $e and .[0].plan.rollback_bundle_sha256 == $r' \
+              "$tmp" 2>/dev/null)" = "true" ]; then
+        rm -f "$tmp"; die "更新後の plan が不正です。元のファイルは変更していません: $pj"
+    fi
     chmod --reference="$pj" "$tmp" 2>/dev/null || true
     if ! mv -f -- "$tmp" "$pj"; then
         rm -f "$tmp"; die "plan を書き込めません: $pj"
@@ -133,7 +147,7 @@ cmd_seal() {
 }
 
 cmd_verify() {
-    local pj="$1"; shift
+    local pj; pj="$(safe_path "${1:-}")"; shift
     local want="" ex="" rb=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -199,10 +213,11 @@ cmd_verify() {
     verify_bundle() {
         local file="$1" key="$2" label="$3"
         local want_h; want_h="$(jq -r --arg k "$key" 'if (.plan[$k] | type) == "string" then .plan[$k] else empty end' "$pj")"
+        local want_ok; want_ok="$(jq -r --arg k "$key" '(.plan[$k] | type) == "string" and (.plan[$k] | test("\\A[0-9a-f]{64}\\z"))' "$pj")"
         if [ -z "$want_h" ]; then
             echo "NG  ${label}のハッシュが plan に未記録（seal を実行してください）"; return 1
         fi
-        if ! [[ "$want_h" =~ ^[0-9a-f]{64}$ ]]; then
+        if [ "$want_ok" != "true" ] || ! [[ "$want_h" =~ ^[0-9a-f]{64}$ ]]; then
             echo "NG  plan に記録された${label}のハッシュが SHA-256 の形式ではありません"; return 1
         fi
         local got_h; got_h="$(hash_file "$file")" || { echo "NG  ${label}を読めません: $file"; return 1; }
@@ -267,7 +282,7 @@ cmd_verify() {
 }
 
 cmd_rules() {
-    local pj="$1"
+    local pj; pj="$(safe_path "${1:-}")"
     single_doc "$pj"
     # 各フィールドを許可された形だけに制限し、違反が1つでもあれば何も出力しない。
     #   - 正規表現は \A…\z で文字列全体を判定する（^ $ は行単位になり得るため）
@@ -323,7 +338,7 @@ cmd_rules() {
        elif ($r.destination_port | type) == "number"
             and ($r.destination_port | floor) == $r.destination_port
             and $r.destination_port >= 1 and $r.destination_port <= 65535
-         then ($r.destination_port | tostring)
+         then ($r.destination_port | floor | tostring)
        else fail($i; "destination_port は 1〜65535 の整数です") end) as $port |
       (if $port != null and ($proto != "tcp" and $proto != "udp")
        then fail($i; "destination_port には protocol tcp / udp が必要です") else . end) |
