@@ -674,13 +674,19 @@ ss -tlnp
 ##### 適用前の必須検証: conntrack
 
 ```bash
-iptables -N IR_CT_TEST 2>/dev/null
-if iptables -A IR_CT_TEST -m conntrack --ctstate ESTABLISHED -j RETURN 2>/dev/null; then
-    echo "OK: conntrack 使用可能"
+# 自分専用の名前のチェーンを作れたときだけ試し、自分で作ったものだけを片付ける。
+# 同名のチェーンが既にあれば作成に失敗するので、既存のチェーンには触れない。
+CT_CHAIN="IR_CT_TEST_$$"
+if iptables -N "$CT_CHAIN" 2>/dev/null; then
+    if iptables -A "$CT_CHAIN" -m conntrack --ctstate ESTABLISHED -j RETURN 2>/dev/null; then
+        echo "OK: conntrack 使用可能"
+    else
+        echo "NG: conntrack が使えません（既存接続の保護が機能しません）"
+    fi
+    iptables -F "$CT_CHAIN" 2>/dev/null; iptables -X "$CT_CHAIN" 2>/dev/null
 else
-    echo "NG: conntrack が使えません（既存接続の保護が機能しません）"
+    echo "NG: テスト用チェーン $CT_CHAIN を作成できません。ここで止めて原因を確認する"
 fi
-iptables -F IR_CT_TEST 2>/dev/null; iptables -X IR_CT_TEST 2>/dev/null
 ```
 
 使えない場合は、ホスト側での隔離を避け、管理プレーン側から実施する。

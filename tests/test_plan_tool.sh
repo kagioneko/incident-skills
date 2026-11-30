@@ -44,8 +44,29 @@ if [ "$ID" = "$(bash "$PT" id ap.json)" ]; then ok "plan-id stable across lifecy
 
 # rules 生成が全ルールを出すこと
 N_JSON="$(jq '.plan.rules|length' plan.json)"
-N_OUT="$(bash "$PT" rules plan.json | grep -c '^ip')"
+N_OUT="$(bash "$PT" rules plan.json | grep -c "^'ip")"
 if [ "$N_JSON" = "$N_OUT" ]; then ok "rules generated ($N_OUT)"; else ng "rules mismatch json=$N_JSON out=$N_OUT"; fi
+
+# 不正な値はシェル構文として出力されず、生成全体が失敗すること
+for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
+           '{"chain":"C","interface_in":"eth0$(id)","action":"DROP"}' \
+           '{"chain":"C","action":"DROP; reboot"}' \
+           '{"chain":"C","source":"1.2.3.4/32 -j ACCEPT","action":"DROP"}' \
+           '{"chain":"C","protocol":"tcp","destination_port":"22;id","action":"DROP"}' \
+           '{"chain":"C","destination_port":22,"action":"DROP"}' \
+           '{"chain":"C","conntrack_states":["NEW","$(id)"],"action":"DROP"}'; do
+    printf '{"plan":{"rules":[%s]}}' "$bad" > bad.json
+    if out="$(bash "$PT" rules bad.json 2>/dev/null)"; then
+        ng "unsafe rule accepted: $bad"
+    elif [ -n "$out" ]; then
+        ng "partial output on invalid rule: $bad"
+    else
+        ok "unsafe rule rejected: $bad"
+    fi
+done
+# コメント中の改行は # 行の中に収まること
+printf '{"plan":{"rules":[{"chain":"C","action":"DROP","comment":"ok\\nreboot"}]}}' > cm.json
+if [ "$(bash "$PT" rules cm.json | grep -vc '^#\|^'"'"'ip')" = "0" ]; then ok "comment newline neutralized"; else ng "comment newline escaped the comment line"; fi
 
 echo "  --- plan_tool: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

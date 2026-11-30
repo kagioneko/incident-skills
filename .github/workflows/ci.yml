@@ -186,17 +186,18 @@ jobs:
         run: |
           export IR_EVIDENCE_BASE=$(mktemp -d)
           bash plugins/incident-skills/skills/incident-response/scripts/collect_evidence.sh quick > /dev/null
-          cd "$IR_EVIDENCE_BASE"
-          mkdir x && tar xzf *.tar.gz -C x
+          cd "$IR_EVIDENCE_BASE"/ir-run.*/
+          sha256sum -c ./*.tar.gz.sha256
+          mkdir x && tar xzf ./*.tar.gz -C x
           cd x/*/ && sha256sum -c MANIFEST.sha256 --quiet
-          echo "manifest verified"
+          echo "archive checksum and manifest verified"
 
       - name: Secret material must not be collected
         run: |
           export IR_EVIDENCE_BASE=$(mktemp -d)
           bash plugins/incident-skills/skills/incident-response/scripts/collect_evidence.sh quick > /dev/null
-          if tar tzf "$IR_EVIDENCE_BASE"/*.tar.gz \
-             | grep -E 'auth/shadow$|auth/gshadow$|ssh_full|credentials\.json$'; then
+          listing="$(tar tzf "$IR_EVIDENCE_BASE"/ir-run.*/*.tar.gz)" || { echo "::error::cannot read archive"; exit 1; }
+          if printf '%s\n' "$listing" | grep -E 'auth/shadow$|auth/gshadow$|ssh_full|credentials\.json$'; then
             echo "::error::secret file bodies were collected"; exit 1
           fi
-          echo "no secret bodies collected"
+          echo "no files with the listed secret names in the archive"

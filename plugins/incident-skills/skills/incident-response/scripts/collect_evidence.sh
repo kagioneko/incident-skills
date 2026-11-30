@@ -9,7 +9,7 @@
 #     full          quick + ルートファイルシステム全体の MAC タイムライン。時間がかかる。
 #
 # 環境変数:
-#   IR_EVIDENCE_BASE   証拠の作成先（既定: /var/tmp）
+#   IR_EVIDENCE_BASE   証拠の作成先（既定: /var/tmp。この下に専用の作業ディレクトリ ir-run.* を作る）
 #
 # ★ 収集しないもの（v3.2 で sensitive モードを廃止）
 #
@@ -90,11 +90,19 @@ REMOVED
     *) echo "FATAL: 不正なモード '$MODE' (quick|full)" >&2; exit 1 ;;
 esac
 
-EVIDENCE_DIR="$(mktemp -d "${EVIDENCE_BASE}/ir-evidence.${HOST}.${TIMESTAMP}.XXXXXX")" || {
-    echo "FATAL: 証拠ディレクトリを作成できません: $EVIDENCE_BASE" >&2
+# 共有の書き込み可能な場所（/var/tmp 等）に推測できる名前のファイルを直接作らない。
+# まず自分専用の作業ディレクトリ（0700）を mktemp で作り、証拠・アーカイブ・
+# チェックサム・パッケージングログはすべてその中に置く。作れなければ中止する。
+WORK_DIR="$(mktemp -d "${EVIDENCE_BASE}/ir-run.XXXXXXXX")" || {
+    echo "FATAL: 作業ディレクトリを作成できません: $EVIDENCE_BASE" >&2
     exit 1
 }
-chmod 700 "$EVIDENCE_DIR"
+chmod 700 "$WORK_DIR" || { echo "FATAL: 作業ディレクトリの権限を設定できません: $WORK_DIR" >&2; exit 1; }
+EVIDENCE_DIR="$(mktemp -d "${WORK_DIR}/ir-evidence.${HOST}.${TIMESTAMP}.XXXXXX")" || {
+    echo "FATAL: 証拠ディレクトリを作成できません: $WORK_DIR" >&2
+    exit 1
+}
+chmod 700 "$EVIDENCE_DIR" || { echo "FATAL: 証拠ディレクトリの権限を設定できません" >&2; exit 1; }
 mkdir -p "$EVIDENCE_DIR"/{volatile,logs,auth,ai_sessions,system,inventory,kernel}
 
 # 収集中のログは証拠ディレクトリ内。パッケージング時のログは外（P0-4）。
@@ -105,7 +113,7 @@ GAPS_LOG="$EVIDENCE_DIR/COLLECTION_GAPS.txt"
 # EVIDENCE_DIR は mktemp で一意。その suffix をアーカイブ名にも使い、
 # 同一ホスト・同一秒に2回起動しても衝突しないようにする。
 RUN_ID="$(basename "$EVIDENCE_DIR" | sed 's/^ir-evidence\.//')"
-PACKAGING_LOG="${EVIDENCE_BASE}/ir-packaging.${RUN_ID}.log"
+PACKAGING_LOG="${WORK_DIR}/ir-packaging.${RUN_ID}.log"
 : > "$ERROR_LOG"
 : > "$GAPS_LOG"
 : > "$PACKAGING_LOG"
@@ -564,7 +572,7 @@ else
 fi
 
 # パッケージング
-ARCHIVE="${EVIDENCE_BASE}/ir-evidence.${RUN_ID}.tar.gz"
+ARCHIVE="${WORK_DIR}/ir-evidence.${RUN_ID}.tar.gz"
 if ! tar --acls --xattrs --numeric-owner \
          -czf "$ARCHIVE" \
          -C "$(dirname "$EVIDENCE_DIR")" \
@@ -582,7 +590,11 @@ if [ ! -s "$ARCHIVE" ]; then
     exit 1
 fi
 
-sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+# チェックサムはファイル名だけで記録する（絶対パスだと回収先で sha256sum -c が通らない）
+( cd "$WORK_DIR" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256" ) || {
+    echo "FATAL: チェックサムを作成できません: ${ARCHIVE}.sha256" >&2
+    exit 1
+}
 chmod 600 "$ARCHIVE" "${ARCHIVE}.sha256" "$PACKAGING_LOG" 2>/dev/null
 
 MYIP="$(hostname -I 2>/dev/null | awk '{print $1}')"

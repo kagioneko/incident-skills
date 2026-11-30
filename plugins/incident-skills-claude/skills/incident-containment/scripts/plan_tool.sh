@@ -174,24 +174,57 @@ cmd_verify() {
 cmd_rules() {
     local pj="$1"
     [ -f "$pj" ] || die "plan.json がありません: $pj"
+    # 各フィールドを許可された形だけに制限し、違反が1つでもあれば何も出力しない。
+    # 出力する各引数はシェル用に引用し、コメントは制御文字を除いて別行の # 行にする。
+    local out
+    out="$(jq -r '
+      def fail($i; $msg): error("rules[\($i)]: \($msg)");
+      def str_or_null($v): ($v == null) or ($v | type == "string");
+      def chk($i; $v; $re; $name):
+        if $v == null then null
+        elif ($v | type) == "string" and ($v | test($re)) then $v
+        else fail($i; "\($name) が不正です: \($v | tojson)") end;
+      def cidr4: "^([0-9]{1,3}\\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$";
+      def cidr6: "^[0-9A-Fa-f:]{2,39}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$";
+      .plan.rules // [] | to_entries[] | .key as $i | .value as $r |
+      (if $r.family == "ipv6" then "ip6tables"
+       elif ($r.family // "ipv4") == "ipv4" then "iptables"
+       else fail($i; "family は ipv4 / ipv6 のみです") end) as $t |
+      (if $t == "ip6tables" then cidr6 else cidr4 end) as $cidr |
+      (chk($i; $r.chain; "^[A-Za-z0-9_-]{1,28}$"; "chain") // fail($i; "chain は必須です")) as $chain |
+      chk($i; $r.interface_in;  "^[A-Za-z0-9_.-]{1,15}\\+?$"; "interface_in")  as $iin |
+      chk($i; $r.interface_out; "^[A-Za-z0-9_.-]{1,15}\\+?$"; "interface_out") as $iout |
+      chk($i; $r.protocol; "^(tcp|udp|icmp|icmpv6|all)$"; "protocol") as $proto |
+      chk($i; $r.source; $cidr; "source") as $src |
+      chk($i; $r.destination; $cidr; "destination") as $dst |
+      (if $r.destination_port == null then null
+       elif ($r.destination_port | type) == "number"
+            and ($r.destination_port | floor) == $r.destination_port
+            and $r.destination_port >= 1 and $r.destination_port <= 65535
+         then ($r.destination_port | tostring)
+       else fail($i; "destination_port は 1〜65535 の整数です") end) as $port |
+      (if $port != null and (($proto // "") | test("^(tcp|udp)$") | not)
+       then fail($i; "destination_port には protocol tcp / udp が必要です") else . end) |
+      (($r.conntrack_states // []) as $cs |
+       if ($cs | type) == "array" and all($cs[]; type == "string" and test("^(NEW|ESTABLISHED|RELATED|INVALID|UNTRACKED)$"))
+       then $cs else fail($i; "conntrack_states が不正です") end) as $states |
+      (chk($i; $r.action; "^(ACCEPT|DROP|REJECT|RETURN|LOG)$"; "action") // fail($i; "action は必須です")) as $action |
+      (if str_or_null($r.comment) then ($r.comment // "" | explode | map(if . < 32 or . == 127 then 32 else . end) | implode)
+       else fail($i; "comment は文字列です") end) as $comment |
+      (if $comment != "" then "# \($comment)" else empty end),
+      ([ $t, "-A", $chain ]
+        + (if $iin   then ["-i", $iin]   else [] end)
+        + (if $iout  then ["-o", $iout]  else [] end)
+        + (if $proto then ["-p", $proto] else [] end)
+        + (if $src   then ["-s", $src]   else [] end)
+        + (if $dst and $dst != "0.0.0.0/0" and $dst != "::/0" then ["-d", $dst] else [] end)
+        + (if $port  then ["--dport", $port] else [] end)
+        + (if ($states | length) > 0 then ["-m", "conntrack", "--ctstate", ($states | join(","))] else [] end)
+        + ["-j", $action]
+       | map(@sh) | join(" "))
+    ' "$pj")" || die "rules の生成に失敗しました（上のエラーを確認してください）"
     echo "# plan.rules から生成（実行はしません。内容を確認してから使ってください）"
-    jq -r '
-      .plan.rules[]? |
-      (if .family == "ipv6" then "ip6tables" else "iptables" end) as $t |
-      [ $t, "-A", .chain ]
-      + (if .interface_in  then ["-i", .interface_in]  else [] end)
-      + (if .interface_out then ["-o", .interface_out] else [] end)
-      + (if .protocol      then ["-p", .protocol]      else [] end)
-      + (if .source        then ["-s", .source]        else [] end)
-      + (if .destination and .destination != "0.0.0.0/0" and .destination != "::/0"
-           then ["-d", .destination] else [] end)
-      + (if .destination_port then ["--dport", (.destination_port|tostring)] else [] end)
-      + (if (.conntrack_states // []) | length > 0
-           then ["-m","conntrack","--ctstate", ((.conntrack_states)|join(","))] else [] end)
-      + ["-j", .action]
-      + (if .comment then ["#", .comment] else [] end)
-      | join(" ")
-    ' "$pj" || die "rules の生成に失敗しました"
+    printf '%s\n' "$out"
 }
 
 case "${1:-}" in

@@ -3,8 +3,8 @@
 # rehearse_containment.sh - 封じ込め手順の事前検証（避難訓練）
 #
 # 使い方:
-#   bash rehearse_containment.sh              環境チェックのみ。何も変更しない
-#   bash rehearse_containment.sh --execute    実際に適用してロールバックまで通す
+#   bash rehearse_containment.sh              環境チェックのみ。ファイアウォールを変更しない
+#   bash rehearse_containment.sh --execute    書き込みテスト＋実際に適用してロールバックまで通す
 #                                             ★ 使い捨て環境専用
 #
 # なぜ必要か:
@@ -25,6 +25,10 @@
 set -u
 
 MODE="${1:-check}"
+case "$MODE" in
+    check|--execute) ;;
+    *) echo "使い方: bash rehearse_containment.sh [--execute]" >&2; exit 2 ;;
+esac
 FAIL=0
 WARN_CONNTRACK=0
 
@@ -62,17 +66,16 @@ else
         && ok "conntrack モジュールを検出" \
         || note "lsmod では conntrack を確認できず（組み込みの可能性あり）"
 
-    iptables -N IR_CT_TEST 2>/dev/null
-    if iptables -A IR_CT_TEST -m conntrack --ctstate ESTABLISHED -j RETURN 2>/dev/null; then
-        ok "conntrack ルールを作成できました"
+    # 既定モードではルールを作らない。マッチ拡張のヘルプが読めるかだけを見る（読み取りのみ）
+    if iptables -m conntrack --help 2>/dev/null | grep -q -- '--ctstate'; then
+        ok "conntrack マッチを利用できます（読み取りのみで確認）"
+        note "→ 実際にルールを作れるかは --execute（使い捨て環境）で確認します"
     else
         warn "conntrack が使用できません"
         note "→ ESTABLISHED,RELATED による既存接続の保護が機能しません"
         note "→ この環境でホスト側隔離を行うと、自分のセッションごと切れます"
         WARN_CONNTRACK=1
     fi
-    iptables -F IR_CT_TEST 2>/dev/null
-    iptables -X IR_CT_TEST 2>/dev/null
 fi
 
 # ---------------------------------------------------------------------
@@ -213,9 +216,29 @@ printf "続行するには REHEARSE-EXECUTE と入力: "
 read -r ans
 [ "$ans" = "REHEARSE-EXECUTE" ] || { echo "中止しました"; exit 1; }
 
-ROLLBACK="/tmp/ir_rehearsal_rollback.sh"
-cat > "$ROLLBACK" <<'RB'
-#!/usr/bin/env bash
+# conntrack の書き込みテスト。自分専用の名前のチェーンを作れたときだけ使い、片付ける。
+# 同名のチェーンが既にあれば作成に失敗するので、既存のチェーンには触れない。
+CT_CHAIN="IR_CT_TEST_$$"
+if iptables -N "$CT_CHAIN" 2>/dev/null; then
+    if iptables -A "$CT_CHAIN" -m conntrack --ctstate ESTABLISHED -j RETURN 2>/dev/null; then
+        ok "conntrack ルールを作成できました"
+    else
+        warn "conntrack ルールを作成できません。ホスト側隔離は推奨しません"
+    fi
+    iptables -F "$CT_CHAIN" 2>/dev/null
+    iptables -X "$CT_CHAIN" 2>/dev/null
+else
+    warn "テスト用チェーン $CT_CHAIN を作成できません（権限不足か同名が既存）。中止します"
+    exit 1
+fi
+
+# ロールバックとログは、自分だけが書ける新しい作業ディレクトリに置く（/tmp の固定名は使わない）
+umask 077
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ir_rehearsal.XXXXXXXX")" || { echo "作業ディレクトリを作成できません。中止します" >&2; exit 1; }
+chmod 700 "$WORK" || { echo "作業ディレクトリの権限を設定できません。中止します" >&2; exit 1; }
+ROLLBACK="$WORK/rollback.sh"
+LOG="$WORK/rehearsal.log"
+{ printf '#!/usr/bin/env bash\nLOG=%q\n' "$LOG"; cat <<'RB'
 set -u
 for T in iptables ip6tables; do
     command -v "$T" >/dev/null 2>&1 || continue
@@ -230,9 +253,10 @@ for T in iptables ip6tables; do
         $T -X "$CHAIN" 2>/dev/null
     done
 done
-echo "[$(date -Is)] 演習ロールバック完了" >> /tmp/ir_rehearsal.log
+echo "[$(date -Is)] 演習ロールバック完了" >> "$LOG"
 RB
-chmod +x "$ROLLBACK"
+} > "$ROLLBACK" || { echo "ロールバックを書き出せません。中止します" >&2; exit 1; }
+chmod 700 "$ROLLBACK"
 
 echo
 echo "デッドマンスイッチを設置します（180秒後に自動ロールバック）"
@@ -248,4 +272,4 @@ echo "→ 適用してください（incident-containment/SKILL.md §5 のコマ
 echo "→ 適用後、別端末から接続を確認"
 echo "→ 確認できたら手動ロールバック: bash $ROLLBACK"
 echo
-echo "演習ログ: /tmp/ir_rehearsal.log"
+echo "演習ログ: $LOG"

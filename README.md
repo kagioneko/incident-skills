@@ -212,12 +212,14 @@ Phase 5  クリーンアップ      incident-cleanup を明示的に呼び出す
 
 ```bash
 # 収集（手元の正本を送り込む方式を推奨）
-scp collect_evidence.sh root@target:/var/tmp/
-ssh root@target 'bash /var/tmp/collect_evidence.sh quick'
+# スクリプトは誰でも書ける /tmp・/var/tmp ではなく、root だけが書ける場所に置く
+scp collect_evidence.sh root@target:/root/
+ssh root@target 'bash /root/collect_evidence.sh quick'
 # 秘密鍵・shadow・認証トークンの「本文」は収集されない（指紋のみ inventory/ に記録）
+# 出力は /var/tmp/ir-run.XXXXXXXX/（0700）の中にまとまる。正確なパスは実行結果に表示される
 
-# 回収して照合
-scp root@target:/var/tmp/ir-evidence.*.tar.gz* ./evidence/original/
+# 回収して照合（パスは実行結果に表示されたものを使う）
+scp 'root@target:/var/tmp/ir-run.*/ir-evidence.*.tar.gz*' ./evidence/original/
 cd evidence/original && sha256sum -c ir-evidence.*.tar.gz.sha256
 ```
 
