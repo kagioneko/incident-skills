@@ -53,7 +53,10 @@ JQ_LIB='
     ($p | length) <= 2 and
     (if $fam == "ipv6" then ($p[0] | ipv6) and ($p[1] | valid_prefix(128))
      else ($p[0] | ipv4) and ($p[1] | valid_prefix(32)) end);
-  def ifname: full("[A-Za-z0-9_.-]{1,15}\\+?");
+  # Linux のインターフェース名として使えない "." と ".." は拒否する
+  def ifname: full("[A-Za-z0-9_.-]{1,15}\\+?") and . != "." and . != "..";
+  # 有効期限はタイムゾーン付きの絶対日時だけ（"tomorrow" などの相対表現は検証のたびに期限が延びる）
+  def rfc3339: full("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})");
 '
 
 # 入力は「JSON 文書がちょうど1つ」でなければならない。
@@ -147,9 +150,9 @@ cmd_verify() {
 
     # 3. 有効期限
     local exp now
-    exp="$(jq -r 'if (.plan.expires_at | type) == "string" then .plan.expires_at else empty end' "$pj")"
+    exp="$(jq -r "$JQ_LIB"'if (.plan.expires_at | type) == "string" and (.plan.expires_at | rfc3339) then .plan.expires_at else empty end' "$pj")"
     if [ -z "$exp" ]; then
-        echo "NG  expires_at が未設定か、文字列ではありません"
+        echo "NG  expires_at が未設定か、タイムゾーン付きの絶対日時（例: 2026-12-01T00:00:00Z）ではありません"
         fail=1
     else
         now="$(date -u +%s)"
@@ -256,8 +259,12 @@ cmd_rules() {
       (if $fam == "ipv6" then "ip6tables" else "iptables" end) as $t |
       (if $r.chain == null then fail($i; "chain は必須です")
        else chk($i; $r.chain; "[A-Za-z0-9_-]{1,28}"; "chain") end) as $chain |
-      chk($i; $r.interface_in;  "[A-Za-z0-9_.-]{1,15}\\+?"; "interface_in")  as $iin |
-      chk($i; $r.interface_out; "[A-Za-z0-9_.-]{1,15}\\+?"; "interface_out") as $iout |
+      def chk_if($i; $v; $name):
+        if $v == null then null
+        elif ($v | type) == "string" and ($v | ifname) then $v
+        else fail($i; "\($name) が不正です: \($v | tojson)") end;
+      chk_if($i; $r.interface_in;  "interface_in")  as $iin |
+      chk_if($i; $r.interface_out; "interface_out") as $iout |
       chk($i; $r.protocol; "tcp|udp|icmp|icmpv6|all"; "protocol") as $proto |
       chk_cidr($i; $r.source; $fam; "source") as $src |
       chk_cidr($i; $r.destination; $fam; "destination") as $dst |

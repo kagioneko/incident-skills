@@ -45,12 +45,24 @@ expect_fail "epoch expiry rejected"       bash "$PT" verify epoch.json --plan-id
 jq '.plan.expires_at=0' plan.json > expnum.json
 expect_fail "non-string expiry rejected"  bash "$PT" verify expnum.json --plan-id "$(bash "$PT" id expnum.json)"
 
+# 有効期限はタイムゾーン付きの絶対日時だけ（相対表現は検証のたびに期限が延びる）
+for e in 'tomorrow' 'next year' '2099-01-01T00:00:00' '2099-13-45T00:00:00Z'; do
+    jq --arg e "$e" '.plan.expires_at=$e' plan.json > rel.json
+    expect_fail "non-absolute expiry rejected: $e" bash "$PT" verify rel.json --plan-id "$(bash "$PT" id rel.json)"
+done
+jq --arg e "$(date -u -d '+30 minutes' -Is)" '.plan.expires_at=$e' plan.json > abs.json
+expect_pass "date -Is expiry accepted"     bash "$PT" verify abs.json --plan-id "$(bash "$PT" id abs.json)"
+
 # 維持経路は、正しい CIDR / インターフェース名だけを数え、不正な値があれば拒否すること
 for keep in '.plan.preserve_cidrs_v4=[null]|.plan.preserve_interfaces=[]' \
             '.plan.preserve_cidrs_v4=["not-a-cidr"]' \
             '.plan.preserve_cidrs_v6=["::::/64"]' \
             '.plan.preserve_interfaces={"a":"tailscale0"}' \
-            '.plan.preserve_interfaces=["eth0;id"]'; do
+            '.plan.preserve_interfaces=["eth0;id"]' \
+            '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=["."]' \
+            '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=[".."]' \
+            '.plan.preserve_interfaces=["tailscale0","."]' \
+            '.plan.preserve_interfaces=["tailscale0",".."]'; do
     jq "$keep" plan.json > keep.json
     expect_fail "invalid preserved route rejected: $keep" bash "$PT" verify keep.json --plan-id "$(bash "$PT" id keep.json)"
 done
@@ -84,6 +96,8 @@ for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
            '{"family":"ipv6","chain":"C","source":"::::/64","action":"ACCEPT"}' \
            '{"family":"ipv6","chain":"C","source":"1:2:3:4:5:6:7:8:9","action":"ACCEPT"}' \
            '{"family":false,"chain":"C","conntrack_states":false,"action":"ACCEPT"}' \
+           '{"chain":"C","interface_in":".","action":"DROP"}' \
+           '{"chain":"C","interface_out":"..","action":"DROP"}' \
            '5'; do
     printf '{"plan":{"rules":[%s]}}' "$bad" > bad.json
     if out="$(bash "$PT" rules bad.json 2>/dev/null)"; then
