@@ -38,9 +38,11 @@ command -v jq >/dev/null 2>&1 || die "jq が必要です"
 #   正規表現は \A…\z で文字列全体を判定する（^ $ は行単位になり得るため）
 JQ_LIB='
   def full($re): test("\\A(?:" + $re + ")\\z");
+  # 数字の先頭ゼロは禁止（iptables は 010 を 8 進数、/024 を /20 と読むため、検査と実際がずれる）
+  def dec3: full("0|[1-9][0-9]{0,2}");
   def valid_prefix($max):
-    (. == null) or (full("[0-9]{1,3}") and (tonumber <= $max));
-  def ipv4: (split(".") | length == 4 and all(.[]; full("[0-9]{1,3}") and (tonumber <= 255)));
+    (. == null) or (dec3 and (tonumber <= $max));
+  def ipv4: (split(".") | length == 4 and all(.[]; dec3 and (tonumber <= 255)));
   def ipv6:
     if full("[0-9A-Fa-f:]{2,39}") | not then false
     elif (split("::") | length) > 2 then false

@@ -64,7 +64,12 @@ for keep in '.plan.preserve_cidrs_v4=[null]|.plan.preserve_interfaces=[]' \
             '.plan.preserve_interfaces=["tailscale0","."]' \
             '.plan.preserve_interfaces=["tailscale0",".."]' \
             '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=["aaaaaaaaaaaaaaa+"]' \
-            '.plan.preserve_interfaces=["tailscale0","aaaaaaaaaaaaaaa+"]'; do
+            '.plan.preserve_interfaces=["tailscale0","aaaaaaaaaaaaaaa+"]' \
+            '.plan.preserve_cidrs_v4=["192.0.2.0/08"]|.plan.preserve_interfaces=[]' \
+            '.plan.preserve_cidrs_v4=["192.0.2.0/024"]|.plan.preserve_interfaces=[]' \
+            '.plan.preserve_cidrs_v4=["010.1.2.3/32"]|.plan.preserve_interfaces=[]' \
+            '.plan.preserve_cidrs_v4=["203.0.113.10/32","192.0.2.0/024"]' \
+            '.plan.preserve_cidrs_v6=["2001:db8::/064"]'; do
     jq "$keep" plan.json > keep.json
     expect_fail "invalid preserved route rejected: $keep" bash "$PT" verify keep.json --plan-id "$(bash "$PT" id keep.json)"
 done
@@ -101,6 +106,10 @@ for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
            '{"chain":"C","interface_in":".","action":"DROP"}' \
            '{"chain":"C","interface_out":"..","action":"DROP"}' \
            '{"chain":"C","interface_in":"aaaaaaaaaaaaaaa+","action":"DROP"}' \
+           '{"chain":"C","source":"192.0.2.0/08","action":"DROP"}' \
+           '{"chain":"C","source":"192.0.2.0/024","action":"DROP"}' \
+           '{"chain":"C","destination":"010.1.2.3","action":"DROP"}' \
+           '{"chain":"C","destination":"10.01.2.3/32","action":"DROP"}' \
            '{"chain":"C","interface_out":"aaaaaaaaaaaaaaa+","action":"DROP"}' \
            '5'; do
     printf '{"plan":{"rules":[%s]}}' "$bad" > bad.json
@@ -131,6 +140,15 @@ for ifn in aaaaaaaaaaaaaaa aaaaaaaaaaaaaa+ eth+; do
     jq --arg i "$ifn" '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=[$i]' plan.json > ifk.json
     expect_pass "preserved interface accepted: $ifn" bash "$PT" verify ifk.json --plan-id "$(bash "$PT" id ifk.json)"
 done
+
+# 先頭ゼロの IPv4 を含む規則が混ざっていれば、出力ゼロで失敗すること
+printf '{"plan":{"rules":[{"chain":"C","source":"203.0.113.10/32","action":"ACCEPT"},{"chain":"C","source":"192.0.2.0/024","action":"DROP"}]}}' > lz.json
+if out="$(bash "$PT" rules lz.json 2>/dev/null)"; then ng "leading-zero rule accepted in mixed list"
+elif [ -n "$out" ]; then ng "partial output with leading-zero rule"
+else ok "leading-zero rule rejected with no output"; fi
+# 0 そのもの（0.0.0.0/0）と通常の値は受理
+printf '{"plan":{"rules":[{"chain":"C","source":"10.0.0.0/8","destination":"0.0.0.0/0","action":"DROP"}]}}' > zero.json
+if bash "$PT" rules zero.json >/dev/null 2>&1; then ok "plain zero accepted"; else ng "plain zero rejected"; fi
 
 # rules が配列でなければ拒否すること
 printf '{"plan":{"rules":false}}' > rf.json
