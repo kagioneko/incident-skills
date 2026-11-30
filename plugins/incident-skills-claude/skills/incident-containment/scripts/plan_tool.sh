@@ -34,12 +34,25 @@ command -v jq >/dev/null 2>&1 || die "jq が必要です"
 #   lifecycle（status / approved_at / executed_at）は可変なので除外する。
 #   これを含めると、承認した瞬間に Plan ID が変わり、照合が必ず失敗する。
 # ---------------------------------------------------------------------
+# 入力は「JSON 文書がちょうど1つ」でなければならない。
+#   jq は複数の文書を順に処理し、前の文書のエラーを後の文書の成功で上書きするため、
+#   2つ目以降を混ぜると検証を素通りしたり、途中までの出力が成功扱いになったりする。
+single_doc() {
+    [ -f "${1:-}" ] || die "plan.json がありません: ${1:-}"
+    [ "$(jq -s 'length' "$1" 2>/dev/null)" = "1" ] \
+        || die "plan.json は JSON 文書を1つだけ含む必要があります: $1"
+}
+
 canon() {
+    single_doc "$1"
     jq -S -c '.plan' "$1" 2>/dev/null || die "plan オブジェクトを読めません: $1"
 }
 
 plan_id() {
-    canon "$1" | tr -d '\n' | sha256sum | awk '{print $1}'
+    # canon の失敗（不正な入力）をパイプで握りつぶさない。空文字列のハッシュを ID として返さない。
+    local c
+    c="$(canon "$1")" || exit 1
+    printf '%s' "$c" | tr -d '\n' | sha256sum | awk '{print $1}'
 }
 
 cmd_id() {
@@ -57,6 +70,7 @@ cmd_seal() {
             *) die "不明なオプション: $1" ;;
         esac
     done
+    single_doc "$pj"
     [ -f "$ex" ] || die "実行スクリプトがありません: $ex"
     [ -f "$rb" ] || die "ロールバックスクリプトがありません: $rb"
     local eh rh tmp
@@ -83,7 +97,7 @@ cmd_verify() {
             *) die "不明なオプション: $1" ;;
         esac
     done
-    [ -f "$pj" ] || die "plan.json がありません: $pj"
+    single_doc "$pj"
     [ -n "$want" ] || die "--plan-id は必須です"
 
     local fail=0
@@ -173,43 +187,73 @@ cmd_verify() {
 
 cmd_rules() {
     local pj="$1"
-    [ -f "$pj" ] || die "plan.json がありません: $pj"
+    single_doc "$pj"
     # 各フィールドを許可された形だけに制限し、違反が1つでもあれば何も出力しない。
+    #   - 正規表現は \A…\z で文字列全体を判定する（^ $ は行単位になり得るため）
+    #   - 省略（null）と型違い（false など）を区別する（// は false も置き換えるので使わない）
+    #   - IPv4 は各オクテット 0〜255、IPv6 は区切りと :: の数まで検査する
     # 出力する各引数はシェル用に引用し、コメントは制御文字を除いて別行の # 行にする。
     local out
     out="$(jq -r '
       def fail($i; $msg): error("rules[\($i)]: \($msg)");
-      def str_or_null($v): ($v == null) or ($v | type == "string");
+      def full($re): test("\\A(?:" + $re + ")\\z");
       def chk($i; $v; $re; $name):
         if $v == null then null
-        elif ($v | type) == "string" and ($v | test($re)) then $v
+        elif ($v | type) == "string" and ($v | full($re)) then $v
         else fail($i; "\($name) が不正です: \($v | tojson)") end;
-      def cidr4: "^([0-9]{1,3}\\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$";
-      def cidr6: "^[0-9A-Fa-f:]{2,39}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$";
-      .plan.rules // [] | to_entries[] | .key as $i | .value as $r |
-      (if $r.family == "ipv6" then "ip6tables"
-       elif ($r.family // "ipv4") == "ipv4" then "iptables"
-       else fail($i; "family は ipv4 / ipv6 のみです") end) as $t |
-      (if $t == "ip6tables" then cidr6 else cidr4 end) as $cidr |
-      (chk($i; $r.chain; "^[A-Za-z0-9_-]{1,28}$"; "chain") // fail($i; "chain は必須です")) as $chain |
-      chk($i; $r.interface_in;  "^[A-Za-z0-9_.-]{1,15}\\+?$"; "interface_in")  as $iin |
-      chk($i; $r.interface_out; "^[A-Za-z0-9_.-]{1,15}\\+?$"; "interface_out") as $iout |
-      chk($i; $r.protocol; "^(tcp|udp|icmp|icmpv6|all)$"; "protocol") as $proto |
-      chk($i; $r.source; $cidr; "source") as $src |
-      chk($i; $r.destination; $cidr; "destination") as $dst |
+      def valid_prefix($max):
+        (. == null) or (full("[0-9]{1,3}") and (tonumber <= $max));
+      def ipv4: (split(".") | length == 4 and all(.[]; full("[0-9]{1,3}") and (tonumber <= 255)));
+      def ipv6:
+        if full("[0-9A-Fa-f:]{2,39}") | not then false
+        elif (split("::") | length) > 2 then false
+        elif test("::") then
+          (split("::") | map(if . == "" then [] else split(":") end)) as $parts |
+          ($parts | add | length) <= 7 and all($parts[][]; full("[0-9A-Fa-f]{1,4}"))
+        else (split(":") | length == 8 and all(.[]; full("[0-9A-Fa-f]{1,4}"))) end;
+      def cidr($fam):
+        (split("/")) as $p |
+        ($p | length) <= 2 and
+        (if $fam == "ipv6" then ($p[0] | ipv6) and ($p[1] | valid_prefix(128))
+         else ($p[0] | ipv4) and ($p[1] | valid_prefix(32)) end);
+      def chk_cidr($i; $v; $fam; $name):
+        if $v == null then null
+        elif ($v | type) == "string" and ($v | cidr($fam)) then $v
+        else fail($i; "\($name) が不正な \($fam) アドレスです: \($v | tojson)") end;
+      (.plan.rules) as $rules |
+      (if $rules == null then [] elif ($rules | type) == "array" then $rules
+       else error("plan.rules は配列でなければなりません") end) |
+      to_entries[] | .key as $i | .value as $r |
+      (if ($r | type) != "object" then fail($i; "ルールはオブジェクトでなければなりません") else . end) |
+      (if $r.family == null or $r.family == "ipv4" then "ipv4"
+       elif $r.family == "ipv6" then "ipv6"
+       else fail($i; "family は ipv4 / ipv6 のみです") end) as $fam |
+      (if $fam == "ipv6" then "ip6tables" else "iptables" end) as $t |
+      (if $r.chain == null then fail($i; "chain は必須です")
+       else chk($i; $r.chain; "[A-Za-z0-9_-]{1,28}"; "chain") end) as $chain |
+      chk($i; $r.interface_in;  "[A-Za-z0-9_.-]{1,15}\\+?"; "interface_in")  as $iin |
+      chk($i; $r.interface_out; "[A-Za-z0-9_.-]{1,15}\\+?"; "interface_out") as $iout |
+      chk($i; $r.protocol; "tcp|udp|icmp|icmpv6|all"; "protocol") as $proto |
+      chk_cidr($i; $r.source; $fam; "source") as $src |
+      chk_cidr($i; $r.destination; $fam; "destination") as $dst |
       (if $r.destination_port == null then null
        elif ($r.destination_port | type) == "number"
             and ($r.destination_port | floor) == $r.destination_port
             and $r.destination_port >= 1 and $r.destination_port <= 65535
          then ($r.destination_port | tostring)
        else fail($i; "destination_port は 1〜65535 の整数です") end) as $port |
-      (if $port != null and (($proto // "") | test("^(tcp|udp)$") | not)
+      (if $port != null and ($proto != "tcp" and $proto != "udp")
        then fail($i; "destination_port には protocol tcp / udp が必要です") else . end) |
-      (($r.conntrack_states // []) as $cs |
-       if ($cs | type) == "array" and all($cs[]; type == "string" and test("^(NEW|ESTABLISHED|RELATED|INVALID|UNTRACKED)$"))
-       then $cs else fail($i; "conntrack_states が不正です") end) as $states |
-      (chk($i; $r.action; "^(ACCEPT|DROP|REJECT|RETURN|LOG)$"; "action") // fail($i; "action は必須です")) as $action |
-      (if str_or_null($r.comment) then ($r.comment // "" | explode | map(if . < 32 or . == 127 then 32 else . end) | implode)
+      (if $r.conntrack_states == null then []
+       elif ($r.conntrack_states | type) == "array"
+            and all($r.conntrack_states[]; type == "string" and full("NEW|ESTABLISHED|RELATED|INVALID|UNTRACKED"))
+         then $r.conntrack_states
+       else fail($i; "conntrack_states が不正です") end) as $states |
+      (if $r.action == null then fail($i; "action は必須です")
+       else chk($i; $r.action; "ACCEPT|DROP|REJECT|RETURN|LOG"; "action") end) as $action |
+      (if $r.comment == null then ""
+       elif ($r.comment | type) == "string"
+         then ($r.comment | explode | map(if . < 32 or . == 127 then 32 else . end) | implode)
        else fail($i; "comment は文字列です") end) as $comment |
       (if $comment != "" then "# \($comment)" else empty end),
       ([ $t, "-A", $chain ]

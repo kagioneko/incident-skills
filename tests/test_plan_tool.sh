@@ -54,7 +54,14 @@ for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
            '{"chain":"C","source":"1.2.3.4/32 -j ACCEPT","action":"DROP"}' \
            '{"chain":"C","protocol":"tcp","destination_port":"22;id","action":"DROP"}' \
            '{"chain":"C","destination_port":22,"action":"DROP"}' \
-           '{"chain":"C","conntrack_states":["NEW","$(id)"],"action":"DROP"}'; do
+           '{"chain":"C","conntrack_states":["NEW","$(id)"],"action":"DROP"}' \
+           '{"chain":"C","action":"DROP\nINVALID"}' \
+           '{"chain":"C","source":"999.1.2.3/32","action":"ACCEPT"}' \
+           '{"chain":"C","source":"1.2.3.4/33","action":"ACCEPT"}' \
+           '{"family":"ipv6","chain":"C","source":"::::/64","action":"ACCEPT"}' \
+           '{"family":"ipv6","chain":"C","source":"1:2:3:4:5:6:7:8:9","action":"ACCEPT"}' \
+           '{"family":false,"chain":"C","conntrack_states":false,"action":"ACCEPT"}' \
+           '5'; do
     printf '{"plan":{"rules":[%s]}}' "$bad" > bad.json
     if out="$(bash "$PT" rules bad.json 2>/dev/null)"; then
         ng "unsafe rule accepted: $bad"
@@ -64,6 +71,21 @@ for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
         ok "unsafe rule rejected: $bad"
     fi
 done
+# rules が配列でなければ拒否すること
+printf '{"plan":{"rules":false}}' > rf.json
+if bash "$PT" rules rf.json >/dev/null 2>&1; then ng "non-array rules accepted"; else ok "non-array rules rejected"; fi
+# JSON 文書が複数あれば、どのコマンドも拒否すること（部分出力・空ハッシュを返さない）
+{ cat plan.json; echo '{"plan":{"rules":[]}}'; } > multi.json
+for sub in id rules; do
+    if out="$(bash "$PT" "$sub" multi.json 2>/dev/null)"; then ng "$sub accepted multiple JSON documents"
+    elif [ -n "$out" ]; then ng "$sub printed output for multiple JSON documents"
+    else ok "$sub rejects multiple JSON documents"; fi
+done
+if bash "$PT" verify multi.json --plan-id "$ID" >/dev/null 2>&1; then ng "verify accepted multiple JSON documents"; else ok "verify rejects multiple JSON documents"; fi
+# 正しい IPv6 / IPv4 は通ること
+printf '{"plan":{"rules":[{"family":"ipv6","chain":"C","source":"2001:db8::1/128","action":"DROP"},{"chain":"C","protocol":"tcp","source":"203.0.113.10","destination_port":22,"action":"ACCEPT"}]}}' > good.json
+if [ "$(bash "$PT" rules good.json | grep -c "^'ip")" = "2" ]; then ok "valid IPv4/IPv6 rules accepted"; else ng "valid rules rejected"; fi
+
 # コメント中の改行は # 行の中に収まること
 printf '{"plan":{"rules":[{"chain":"C","action":"DROP","comment":"ok\\nreboot"}]}}' > cm.json
 if [ "$(bash "$PT" rules cm.json | grep -vc '^#\|^'"'"'ip')" = "0" ]; then ok "comment newline neutralized"; else ng "comment newline escaped the comment line"; fi
