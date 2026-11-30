@@ -62,7 +62,9 @@ for keep in '.plan.preserve_cidrs_v4=[null]|.plan.preserve_interfaces=[]' \
             '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=["."]' \
             '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=[".."]' \
             '.plan.preserve_interfaces=["tailscale0","."]' \
-            '.plan.preserve_interfaces=["tailscale0",".."]'; do
+            '.plan.preserve_interfaces=["tailscale0",".."]' \
+            '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=["aaaaaaaaaaaaaaa+"]' \
+            '.plan.preserve_interfaces=["tailscale0","aaaaaaaaaaaaaaa+"]'; do
     jq "$keep" plan.json > keep.json
     expect_fail "invalid preserved route rejected: $keep" bash "$PT" verify keep.json --plan-id "$(bash "$PT" id keep.json)"
 done
@@ -98,6 +100,8 @@ for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
            '{"family":false,"chain":"C","conntrack_states":false,"action":"ACCEPT"}' \
            '{"chain":"C","interface_in":".","action":"DROP"}' \
            '{"chain":"C","interface_out":"..","action":"DROP"}' \
+           '{"chain":"C","interface_in":"aaaaaaaaaaaaaaa+","action":"DROP"}' \
+           '{"chain":"C","interface_out":"aaaaaaaaaaaaaaa+","action":"DROP"}' \
            '5'; do
     printf '{"plan":{"rules":[%s]}}' "$bad" > bad.json
     if out="$(bash "$PT" rules bad.json 2>/dev/null)"; then
@@ -119,6 +123,14 @@ printf '{"plan":{"rules":[{"chain":"C","action":"ACCEPT"},{"chain":"C","action":
 if out="$(bash "$PT" rules mixed.json 2>/dev/null)"; then ng "mixed valid/invalid rules accepted"
 elif [ -n "$out" ]; then ng "partial output for mixed valid/invalid rules"
 else ok "mixed valid/invalid rules rejected with no output"; fi
+
+# インターフェース名の長さ: 15文字・14文字＋"+"・eth+ は受理
+for ifn in aaaaaaaaaaaaaaa aaaaaaaaaaaaaa+ eth+; do
+    printf '{"plan":{"rules":[{"chain":"C","interface_in":"%s","action":"DROP"}]}}' "$ifn" > ifn.json
+    if bash "$PT" rules ifn.json >/dev/null 2>&1; then ok "interface accepted: $ifn"; else ng "interface rejected: $ifn"; fi
+    jq --arg i "$ifn" '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=[$i]' plan.json > ifk.json
+    expect_pass "preserved interface accepted: $ifn" bash "$PT" verify ifk.json --plan-id "$(bash "$PT" id ifk.json)"
+done
 
 # rules が配列でなければ拒否すること
 printf '{"plan":{"rules":false}}' > rf.json
