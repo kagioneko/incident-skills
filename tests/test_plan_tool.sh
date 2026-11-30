@@ -94,14 +94,24 @@ printf '{}\n' | bash "$PT" seal - --exec apply.sh --rollback rollback.sh >/dev/n
 if [ "$(jq -s 'length == 1 and (.[0].plan.rules | length) > 0' ./-)" = "true" ]; then ok "seal keeps the file named '-' intact"; else ng "seal corrupted the file named '-'"; fi
 rm -f ./-
 # ファイル名の末尾の改行を落とさないこと（別のファイルを読んだり上書きしたりしない）
-cp plan.json nl.json; jq '.plan.level=99' plan.json > $'nl.json\n'
+# 2つのファイルはルールの件数と記録ハッシュを変えておき、取り違えを確実に見分けられるようにする
+cp plan.json nl.json
+jq '.plan.level=99 | .plan.rules += [{"chain":"C","action":"DROP"}]
+    | .plan.execution_bundle_sha256=("0" * 64) | .plan.rollback_bundle_sha256=("1" * 64)' plan.json > $'nl.json\n'
 IA="$(bash "$PT" id nl.json)"; IB="$(bash "$PT" id $'nl.json\n')"
 if [ "$IA" != "$IB" ] && [ "$IB" = "$(jq -S -c '.plan' $'nl.json\n' | tr -d '\n' | sha256sum | awk '{print $1}')" ]; then ok "id targets the newline-suffixed file"; else ng "id read the wrong file for a newline-suffixed name"; fi
 if [ "$(bash "$PT" rules $'nl.json\n' | grep -c "^'ip")" = "$(jq '.plan.rules|length' $'nl.json\n')" ]; then ok "rules targets the newline-suffixed file"; else ng "rules read the wrong file"; fi
 expect_fail "verify does not fall back to the other file" bash "$PT" verify $'nl.json\n' --plan-id "$IA"
 SA="$(sha256sum < nl.json)"
 bash "$PT" seal $'nl.json\n' --exec apply.sh --rollback rollback.sh >/dev/null 2>&1
-if [ "$SA" = "$(sha256sum < nl.json)" ] && [ -n "$(jq -r '.plan.execution_bundle_sha256 // empty' $'nl.json\n')" ]; then ok "seal writes only the newline-suffixed file"; else ng "seal modified the wrong file"; fi
+EH="$(sha256sum < apply.sh | awk '{print $1}')"; RH="$(sha256sum < rollback.sh | awk '{print $1}')"
+if [ "$SA" = "$(sha256sum < nl.json)" ] \
+   && [ "$(jq -r '.plan.execution_bundle_sha256' $'nl.json\n')" = "$EH" ] \
+   && [ "$(jq -r '.plan.rollback_bundle_sha256' $'nl.json\n')" = "$RH" ]; then
+    ok "seal writes only the newline-suffixed file"
+else
+    ng "seal modified the wrong file"
+fi
 rm -f nl.json $'nl.json\n'
 # status は文字列全体で一致させること
 jq '.lifecycle.status="approved\n"' plan.json > stnl.json
