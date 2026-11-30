@@ -83,6 +83,19 @@ plan_id() {
     printf '%s' "$c" | tr -d '\n' | sha256sum | awk '{print $1}'
 }
 
+# ファイルの「内容」の SHA-256。名前が "-" や "--help" でも内容を読む（引数で渡さない）。
+hash_file() {
+    local f="$1" h
+    [ -f "$f" ] && [ -r "$f" ] || return 1
+    h="$(sha256sum < "$f" | awk '{print $1}')" || return 1
+    [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$h"
+}
+
+# verify は検査の途中でファイルを差し替えられても影響を受けないよう、一度だけ写した写しを検査する
+SNAP=""
+trap '[ -n "$SNAP" ] && rm -f "$SNAP"' EXIT
+
 cmd_id() {
     [ -f "${1:-}" ] || die "plan.json がありません"
     plan_id "$1"
@@ -99,19 +112,24 @@ cmd_seal() {
         esac
     done
     single_doc "$pj"
-    [ -f "$ex" ] || die "実行スクリプトがありません: $ex"
-    [ -f "$rb" ] || die "ロールバックスクリプトがありません: $rb"
-    local eh rh tmp
-    eh="$(sha256sum "$ex" | awk '{print $1}')"
-    rh="$(sha256sum "$rb" | awk '{print $1}')"
-    tmp="$(mktemp)"
-    jq --arg e "$eh" --arg r "$rh" \
-       '.plan.execution_bundle_sha256=$e | .plan.rollback_bundle_sha256=$r' \
-       "$pj" > "$tmp" || die "plan の更新に失敗"
-    mv "$tmp" "$pj"
+    local eh rh tmp id
+    eh="$(hash_file "$ex")" || die "実行スクリプトを読めません: $ex"
+    rh="$(hash_file "$rb")" || die "ロールバックスクリプトを読めません: $rb"
+    # 同じディレクトリの一時ファイルに書いてから置き換える。どの手順の失敗も成功扱いにしない。
+    tmp="$(mktemp "$(dirname -- "$pj")/.plan_tool.XXXXXX")" || die "一時ファイルを作成できません"
+    if ! jq --arg e "$eh" --arg r "$rh" \
+            '.plan.execution_bundle_sha256=$e | .plan.rollback_bundle_sha256=$r' \
+            "$pj" > "$tmp"; then
+        rm -f "$tmp"; die "plan の更新に失敗しました"
+    fi
+    chmod --reference="$pj" "$tmp" 2>/dev/null || true
+    if ! mv -f -- "$tmp" "$pj"; then
+        rm -f "$tmp"; die "plan を書き込めません: $pj"
+    fi
+    id="$(plan_id "$pj")" || die "Plan ID を計算できません: $pj"
     echo "execution_bundle_sha256=$eh"
     echo "rollback_bundle_sha256=$rh"
-    echo "plan_id=$(plan_id "$pj")"
+    echo "plan_id=$id"
 }
 
 cmd_verify() {
@@ -127,6 +145,10 @@ cmd_verify() {
     done
     single_doc "$pj"
     [ -n "$want" ] || die "--plan-id は必須です"
+    SNAP="$(mktemp)" || die "一時ファイルを作成できません"
+    cat -- "$pj" > "$SNAP" || die "plan.json を読めません: $pj"
+    pj="$SNAP"
+    single_doc "$pj"
 
     local fail=0
 
@@ -164,7 +186,7 @@ cmd_verify() {
         if ! expu="$(date -u -d "$exp" +%s 2>/dev/null)" || [ -z "$expu" ]; then
             echo "NG  expires_at を解釈できません: $exp"
             fail=1
-        elif [ "$now" -gt "$expu" ]; then
+        elif [ "$now" -ge "$expu" ]; then
             echo "NG  期限切れ (expires_at=$exp / now=$(date -u -Is))"
             echo "      → 最新の接続状態から再生成してください。"
             fail=1
@@ -176,12 +198,14 @@ cmd_verify() {
     # 4. 実行スクリプトのハッシュ
     verify_bundle() {
         local file="$1" key="$2" label="$3"
-        local want_h; want_h="$(jq -r ".plan.${key} // empty" "$pj")"
+        local want_h; want_h="$(jq -r --arg k "$key" 'if (.plan[$k] | type) == "string" then .plan[$k] else empty end' "$pj")"
         if [ -z "$want_h" ]; then
             echo "NG  ${label}のハッシュが plan に未記録（seal を実行してください）"; return 1
         fi
-        [ -f "$file" ] || { echo "NG  ${label}が見つかりません: $file"; return 1; }
-        local got_h; got_h="$(sha256sum "$file" | awk '{print $1}')"
+        if ! [[ "$want_h" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "NG  plan に記録された${label}のハッシュが SHA-256 の形式ではありません"; return 1
+        fi
+        local got_h; got_h="$(hash_file "$file")" || { echo "NG  ${label}を読めません: $file"; return 1; }
         if [ "$got_h" != "$want_h" ]; then
             echo "NG  ${label}が承認時と異なります"
             echo "      承認時: $want_h"
@@ -223,9 +247,19 @@ cmd_verify() {
         echo "OK  維持経路 $keep 件"
     fi
 
+    # 6. rules の形式（rules サブコマンドと同じ検査）
+    if ( cmd_rules "$pj" ) >/dev/null 2>&1; then
+        echo "OK  rules の形式"
+    else
+        echo "NG  rules に不正な値があります（plan_tool.sh rules で詳細を確認）"
+        fail=1
+    fi
+
     echo
     if [ "$fail" -eq 0 ]; then
-        echo "検証に合格しました。実行してよい状態です。"
+        echo "検証に合格しました（Plan ID・status・有効期限・維持経路の指定・rules の形式、"
+        echo "および指定されたスクリプトのハッシュ）。"
+        echo "維持経路が実際に通ることは保証しません。適用前の演習と、デッドマンスイッチで確認してください。"
         return 0
     fi
     echo "★ 検証に失敗しました。実行しないでください。"
@@ -256,6 +290,10 @@ cmd_rules() {
        else error("plan.rules は配列でなければなりません") end) |
       to_entries[] | .key as $i | .value as $r |
       (if ($r | type) != "object" then fail($i; "ルールはオブジェクトでなければなりません") else . end) |
+      # 知らない項目は黙って無視しない（例: destination_ports の誤記でポート制限が消える）
+      (($r | keys) - ["family", "hook", "chain", "interface_in", "interface_out", "protocol", "source",
+                      "destination", "destination_port", "conntrack_states", "action", "comment"]) as $unknown |
+      (if ($unknown | length) > 0 then fail($i; "未対応の項目があります: \($unknown | join(", "))") else . end) |
       (if $r.family == null or $r.family == "ipv4" then "ipv4"
        elif $r.family == "ipv6" then "ipv6"
        else fail($i; "family は ipv4 / ipv6 のみです") end) as $fam |
@@ -268,6 +306,16 @@ cmd_rules() {
         else fail($i; "\($name) が不正です: \($v | tojson)") end;
       chk_if($i; $r.interface_in;  "interface_in")  as $iin |
       chk_if($i; $r.interface_out; "interface_out") as $iout |
+      (if $r.hook == null then null
+       elif ($r.hook | type) == "string" and ($r.hook | full("INPUT|OUTPUT|FORWARD")) then $r.hook
+       else fail($i; "hook は INPUT / OUTPUT / FORWARD のみです") end) as $hook |
+      # 組み込みチェーンなら chain が、独自チェーンなら hook が、パケットの向きを決める
+      (if ($chain | full("INPUT|OUTPUT|FORWARD")) then
+         (if $hook != null and $hook != $chain then fail($i; "hook と chain が食い違っています") else $chain end)
+       else $hook end) as $dir |
+      (if $dir == "INPUT" and $iout != null then fail($i; "INPUT では interface_out は使えません")
+       elif $dir == "OUTPUT" and $iin != null then fail($i; "OUTPUT では interface_in は使えません")
+       else . end) |
       chk($i; $r.protocol; "tcp|udp|icmp|icmpv6|all"; "protocol") as $proto |
       chk_cidr($i; $r.source; $fam; "source") as $src |
       chk_cidr($i; $r.destination; $fam; "destination") as $dst |

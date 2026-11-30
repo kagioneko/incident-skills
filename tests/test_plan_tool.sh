@@ -74,6 +74,38 @@ for keep in '.plan.preserve_cidrs_v4=[null]|.plan.preserve_interfaces=[]' \
     expect_fail "invalid preserved route rejected: $keep" bash "$PT" verify keep.json --plan-id "$(bash "$PT" id keep.json)"
 done
 
+# ファイル名が "-" や "--help" でも、ファイルの「内容」をハッシュすること
+cp plan.json dash.json
+printf 'echo apply\n' > ./-; printf 'echo rollback\n' > ./--help
+bash "$PT" seal dash.json --exec - --rollback --help < /dev/null >/dev/null 2>&1
+DID="$(bash "$PT" id dash.json)"
+expect_pass "seal/verify hash file named '-' by content" bash "$PT" verify dash.json --plan-id "$DID" --exec - --rollback --help < /dev/null
+printf 'echo evil\n' >> ./-
+expect_fail "modified file named '-' rejected"  bash "$PT" verify dash.json --plan-id "$DID" --exec - < /dev/null
+printf 'echo evil\n' >> ./--help
+expect_fail "modified file named '--help' rejected" bash "$PT" verify dash.json --plan-id "$DID" --rollback --help < /dev/null
+rm -f ./- ./--help
+# 記録されたハッシュが SHA-256 の形式でなければ拒否すること
+jq '.plan.execution_bundle_sha256="not-a-hash"' plan.json > badhash.json
+expect_fail "malformed recorded hash rejected" bash "$PT" verify badhash.json --plan-id "$(bash "$PT" id badhash.json)" --exec apply.sh
+
+# seal は書き込みに失敗したら非ゼロで終わり、Plan ID を表示しないこと
+mkdir ro && cp plan.json ro/plan.json && chmod 500 ro
+if [ "$(id -u)" -ne 0 ]; then
+    if out="$(bash "$PT" seal ro/plan.json --exec apply.sh --rollback rollback.sh 2>/dev/null)"; then ng "seal succeeded in a read-only directory"
+    elif printf '%s' "$out" | grep -q plan_id; then ng "seal printed plan_id after failing"
+    else ok "seal fails cleanly when it cannot write"; fi
+fi
+chmod 700 ro
+
+# 期限ちょうどの秒も期限切れとして拒否すること
+jq --arg e "$(date -u -Is)" '.plan.expires_at=$e' plan.json > now.json
+expect_fail "expiry equal to now rejected"  bash "$PT" verify now.json --plan-id "$(bash "$PT" id now.json)"
+
+# verify は rules の形式も検査すること
+jq '.plan.rules=false' plan.json > vrules.json
+expect_fail "verify rejects invalid rules"  bash "$PT" verify vrules.json --plan-id "$(bash "$PT" id vrules.json)"
+
 # seal は複数文書の入力を拒否し、ファイルを書き換えないこと
 { cat plan.json; echo '{"plan":{}}'; } > sealmulti.json
 before="$(sha256sum sealmulti.json)"
@@ -149,6 +181,25 @@ else ok "leading-zero rule rejected with no output"; fi
 # 0 そのもの（0.0.0.0/0）と通常の値は受理
 printf '{"plan":{"rules":[{"chain":"C","source":"10.0.0.0/8","destination":"0.0.0.0/0","action":"DROP"}]}}' > zero.json
 if bash "$PT" rules zero.json >/dev/null 2>&1; then ok "plain zero accepted"; else ng "plain zero rejected"; fi
+
+# 知らない項目・向きの矛盾は拒否すること
+for bad in '{"chain":"INPUT","protocol":"tcp","destination_ports":[22],"action":"ACCEPT"}' \
+           '{"chain":"INPUT","table":"nat","action":"ACCEPT"}' \
+           '{"chain":"INPUT","interface_out":"eth0","action":"DROP"}' \
+           '{"chain":"OUTPUT","interface_in":"eth0","action":"DROP"}' \
+           '{"chain":"IR_IN","hook":"INPUT","interface_out":"eth0","action":"DROP"}' \
+           '{"chain":"IR_OUT","hook":"OUTPUT","interface_in":"eth0","action":"DROP"}' \
+           '{"chain":"INPUT","hook":"OUTPUT","action":"DROP"}' \
+           '{"chain":"C","hook":"PREROUTING","action":"DROP"}' \
+           '{"chain":"C","hook":false,"action":"DROP"}'; do
+    printf '{"plan":{"rules":[{"chain":"C","action":"ACCEPT"},%s]}}' "$bad" > uk.json
+    if out="$(bash "$PT" rules uk.json 2>/dev/null)"; then ng "accepted: $bad"
+    elif [ -n "$out" ]; then ng "partial output: $bad"
+    else ok "rejected with no output: $bad"; fi
+done
+# 正しい組み合わせは受理
+printf '{"plan":{"rules":[{"chain":"FORWARD","interface_in":"eth0","interface_out":"eth1","action":"DROP"},{"chain":"IR_IN","hook":"INPUT","interface_in":"lo","action":"RETURN"}]}}' > dir.json
+if [ "$(bash "$PT" rules dir.json | grep -c "^'ip")" = "2" ]; then ok "consistent chain/interface accepted"; else ng "consistent chain/interface rejected"; fi
 
 # rules が配列でなければ拒否すること
 printf '{"plan":{"rules":false}}' > rf.json
