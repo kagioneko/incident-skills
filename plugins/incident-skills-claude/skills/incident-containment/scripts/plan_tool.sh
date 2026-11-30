@@ -65,14 +65,9 @@ JQ_LIB='
 # 入力は「JSON 文書がちょうど1つ」でなければならない。
 #   jq は複数の文書を順に処理し、前の文書のエラーを後の文書の成功で上書きするため、
 #   2つ目以降を混ぜると検証を素通りしたり、途中までの出力が成功扱いになったりする。
-# "-" や "-x" で始まるパスは、jq に標準入力やオプションと解釈されないよう ./ を付ける
-safe_path() {
-    case "$1" in
-        -*) printf './%s' "$1" ;;
-        *)  printf '%s' "$1" ;;
-    esac
-}
-
+# "-" や "-x" で始まるパスは、jq に標準入力やオプションと解釈されないよう ./ を付ける。
+#   $(...) で受け取ると末尾の改行が消えて別のファイルを指すので、変数をその場で書き換える。
+#   使い方: local pj="${1:-}"; [ "${pj#-}" != "$pj" ] && pj="./$pj"
 single_doc() {
     [ -f "${1:-}" ] || die "plan.json がありません: ${1:-}"
     [ "$(jq -s 'length' "$1" 2>/dev/null)" = "1" ] \
@@ -105,12 +100,15 @@ SNAP=""
 trap '[ -n "$SNAP" ] && rm -f "$SNAP"' EXIT
 
 cmd_id() {
-    [ -f "${1:-}" ] || die "plan.json がありません"
-    plan_id "$(safe_path "$1")"
+    local pj="${1:-}"
+    [ "${pj#-}" != "$pj" ] && pj="./$pj"
+    [ -f "$pj" ] || die "plan.json がありません"
+    plan_id "$pj"
 }
 
 cmd_seal() {
-    local pj; pj="$(safe_path "${1:-}")"; shift
+    local pj="${1:-}"; shift
+    [ "${pj#-}" != "$pj" ] && pj="./$pj"
     local ex="" rb=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -124,7 +122,13 @@ cmd_seal() {
     eh="$(hash_file "$ex")" || die "実行スクリプトを読めません: $ex"
     rh="$(hash_file "$rb")" || die "ロールバックスクリプトを読めません: $rb"
     # 同じディレクトリの一時ファイルに書いてから置き換える。どの手順の失敗も成功扱いにしない。
-    tmp="$(mktemp "$(dirname -- "$pj")/.plan_tool.XXXXXX")" || die "一時ファイルを作成できません"
+    # 親ディレクトリも $(dirname) を使わずに取り出す（末尾の改行が消えて別の場所になるため）
+    local dir
+    case "$pj" in
+        */*) dir="${pj%/*}"; [ -n "$dir" ] || dir="/" ;;
+        *)   dir="." ;;
+    esac
+    tmp="$(mktemp "$dir/.plan_tool.XXXXXX")" || die "一時ファイルを作成できません"
     if ! jq --arg e "$eh" --arg r "$rh" \
             '.plan.execution_bundle_sha256=$e | .plan.rollback_bundle_sha256=$r' \
             "$pj" > "$tmp"; then
@@ -147,7 +151,8 @@ cmd_seal() {
 }
 
 cmd_verify() {
-    local pj; pj="$(safe_path "${1:-}")"; shift
+    local pj="${1:-}"; shift
+    [ "${pj#-}" != "$pj" ] && pj="./$pj"
     local want="" ex="" rb=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -179,7 +184,11 @@ cmd_verify() {
     fi
 
     # 2. status
-    local st; st="$(jq -r '.lifecycle.status // "missing"' "$pj")"
+    # 値の判定は jq の中で文字列全体を完全一致させる（"approved\n" などを通さない）
+    local st; st="$(jq -r '.lifecycle.status as $s |
+        if $s == null then "missing"
+        elif ($s | type) == "string" and ($s | test("\\A(proposed|approved|executed|invalidated)\\z")) then $s
+        else "invalid" end' "$pj")"
     case "$st" in
         proposed|approved) echo "OK  status=$st" ;;
         executed)   echo "NG  status=executed（既に実行済み）"; fail=1 ;;
@@ -282,7 +291,8 @@ cmd_verify() {
 }
 
 cmd_rules() {
-    local pj; pj="$(safe_path "${1:-}")"
+    local pj="${1:-}"
+    [ "${pj#-}" != "$pj" ] && pj="./$pj"
     single_doc "$pj"
     # 各フィールドを許可された形だけに制限し、違反が1つでもあれば何も出力しない。
     #   - 正規表現は \A…\z で文字列全体を判定する（^ $ は行単位になり得るため）

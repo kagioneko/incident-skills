@@ -93,6 +93,20 @@ if [ "$(printf '{}\n' | bash "$PT" rules - | grep -c "^'ip")" = "$(jq '.plan.rul
 printf '{}\n' | bash "$PT" seal - --exec apply.sh --rollback rollback.sh >/dev/null 2>&1
 if [ "$(jq -s 'length == 1 and (.[0].plan.rules | length) > 0' ./-)" = "true" ]; then ok "seal keeps the file named '-' intact"; else ng "seal corrupted the file named '-'"; fi
 rm -f ./-
+# ファイル名の末尾の改行を落とさないこと（別のファイルを読んだり上書きしたりしない）
+cp plan.json nl.json; jq '.plan.level=99' plan.json > $'nl.json\n'
+IA="$(bash "$PT" id nl.json)"; IB="$(bash "$PT" id $'nl.json\n')"
+if [ "$IA" != "$IB" ] && [ "$IB" = "$(jq -S -c '.plan' $'nl.json\n' | tr -d '\n' | sha256sum | awk '{print $1}')" ]; then ok "id targets the newline-suffixed file"; else ng "id read the wrong file for a newline-suffixed name"; fi
+if [ "$(bash "$PT" rules $'nl.json\n' | grep -c "^'ip")" = "$(jq '.plan.rules|length' $'nl.json\n')" ]; then ok "rules targets the newline-suffixed file"; else ng "rules read the wrong file"; fi
+expect_fail "verify does not fall back to the other file" bash "$PT" verify $'nl.json\n' --plan-id "$IA"
+SA="$(sha256sum < nl.json)"
+bash "$PT" seal $'nl.json\n' --exec apply.sh --rollback rollback.sh >/dev/null 2>&1
+if [ "$SA" = "$(sha256sum < nl.json)" ] && [ -n "$(jq -r '.plan.execution_bundle_sha256 // empty' $'nl.json\n')" ]; then ok "seal writes only the newline-suffixed file"; else ng "seal modified the wrong file"; fi
+rm -f nl.json $'nl.json\n'
+# status は文字列全体で一致させること
+jq '.lifecycle.status="approved\n"' plan.json > stnl.json
+expect_fail "status with trailing newline rejected" bash "$PT" verify stnl.json --plan-id "$(bash "$PT" id stnl.json)"
+
 # 記録されたハッシュの末尾に改行があっても拒否すること
 jq --arg h "$(jq -r '.plan.execution_bundle_sha256' plan.json)" '.plan.execution_bundle_sha256=($h + "\n")' plan.json > nlhash.json
 expect_fail "recorded hash with trailing newline rejected" bash "$PT" verify nlhash.json --plan-id "$(bash "$PT" id nlhash.json)" --exec apply.sh
