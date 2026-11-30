@@ -34,6 +34,28 @@ command -v jq >/dev/null 2>&1 || die "jq が必要です"
 #   lifecycle（status / approved_at / executed_at）は可変なので除外する。
 #   これを含めると、承認した瞬間に Plan ID が変わり、照合が必ず失敗する。
 # ---------------------------------------------------------------------
+# rules と verify で共通に使うアドレス・名前の検査（jq の関数定義）
+#   正規表現は \A…\z で文字列全体を判定する（^ $ は行単位になり得るため）
+JQ_LIB='
+  def full($re): test("\\A(?:" + $re + ")\\z");
+  def valid_prefix($max):
+    (. == null) or (full("[0-9]{1,3}") and (tonumber <= $max));
+  def ipv4: (split(".") | length == 4 and all(.[]; full("[0-9]{1,3}") and (tonumber <= 255)));
+  def ipv6:
+    if full("[0-9A-Fa-f:]{2,39}") | not then false
+    elif (split("::") | length) > 2 then false
+    elif test("::") then
+      (split("::") | map(if . == "" then [] else split(":") end)) as $parts |
+      ($parts | add | length) <= 7 and all($parts[][]; full("[0-9A-Fa-f]{1,4}"))
+    else (split(":") | length == 8 and all(.[]; full("[0-9A-Fa-f]{1,4}"))) end;
+  def cidr($fam):
+    (split("/")) as $p |
+    ($p | length) <= 2 and
+    (if $fam == "ipv6" then ($p[0] | ipv6) and ($p[1] | valid_prefix(128))
+     else ($p[0] | ipv4) and ($p[1] | valid_prefix(32)) end);
+  def ifname: full("[A-Za-z0-9_.-]{1,15}\\+?");
+'
+
 # 入力は「JSON 文書がちょうど1つ」でなければならない。
 #   jq は複数の文書を順に処理し、前の文書のエラーを後の文書の成功で上書きするため、
 #   2つ目以降を混ぜると検証を素通りしたり、途中までの出力が成功扱いになったりする。
@@ -125,21 +147,23 @@ cmd_verify() {
 
     # 3. 有効期限
     local exp now
-    exp="$(jq -r '.plan.expires_at // empty' "$pj")"
+    exp="$(jq -r 'if (.plan.expires_at | type) == "string" then .plan.expires_at else empty end' "$pj")"
     if [ -z "$exp" ]; then
-        echo "NG  expires_at が未設定"
+        echo "NG  expires_at が未設定か、文字列ではありません"
         fail=1
     else
         now="$(date -u +%s)"
-        local expu; expu="$(date -u -d "$exp" +%s 2>/dev/null)" || { echo "NG  expires_at を解釈できません: $exp"; fail=1; expu=0; }
-        if [ "$expu" -ne 0 ]; then
-            if [ "$now" -gt "$expu" ]; then
-                echo "NG  期限切れ (expires_at=$exp / now=$(date -u -Is))"
-                echo "      → 最新の接続状態から再生成してください。"
-                fail=1
-            else
-                echo "OK  有効期限内 (残り $(( (expu-now)/60 )) 分)"
-            fi
+        local expu
+        # 解釈の成否と時刻の値を分けて扱う（1970-01-01 = 0 も期限として比較する）
+        if ! expu="$(date -u -d "$exp" +%s 2>/dev/null)" || [ -z "$expu" ]; then
+            echo "NG  expires_at を解釈できません: $exp"
+            fail=1
+        elif [ "$now" -gt "$expu" ]; then
+            echo "NG  期限切れ (expires_at=$exp / now=$(date -u -Is))"
+            echo "      → 最新の接続状態から再生成してください。"
+            fail=1
+        else
+            echo "OK  有効期限内 (残り $(( (expu-now)/60 )) 分)"
         fi
     fi
 
@@ -168,8 +192,25 @@ cmd_verify() {
     fi
 
     # 5. 維持経路の存在
-    local keep; keep="$(jq -r '[.plan.preserve_cidrs_v4[]?, .plan.preserve_cidrs_v6[]?, .plan.preserve_interfaces[]?] | length' "$pj")"
-    if [ "$keep" -eq 0 ]; then
+    #   各フィールドは省略か配列のみ。要素は v4/v6 の CIDR・インターフェース名として正しいものだけを数え、
+    #   不正な要素が1つでもあれば不合格にする（null や "not-a-cidr" を件数に入れない）。
+    local keep
+    keep="$(jq -r "$JQ_LIB"'
+      def items($k; f):
+        .plan[$k] as $v |
+        if $v == null then {n: 0, bad: 0}
+        elif ($v | type) != "array" then {n: 0, bad: 1}
+        else {n: ($v | length),
+              bad: ([$v[] | select((type != "string") or (f | not))] | length)} end;
+      [ items("preserve_cidrs_v4"; cidr("ipv4")),
+        items("preserve_cidrs_v6"; cidr("ipv6")),
+        items("preserve_interfaces"; ifname) ] |
+      if (map(.bad) | add) > 0 then "invalid" else (map(.n) | add | tostring) end
+    ' "$pj")" || keep="invalid"
+    if [ "$keep" = "invalid" ]; then
+        echo "NG  維持経路に不正な値があります（preserve_cidrs_v4 / preserve_cidrs_v6 / preserve_interfaces を確認）"
+        fail=1
+    elif [ "$keep" -eq 0 ]; then
         echo "NG  維持する経路が1つも指定されていません（適用すると復旧手段を失います）"
         fail=1
     else
@@ -194,28 +235,12 @@ cmd_rules() {
     #   - IPv4 は各オクテット 0〜255、IPv6 は区切りと :: の数まで検査する
     # 出力する各引数はシェル用に引用し、コメントは制御文字を除いて別行の # 行にする。
     local out
-    out="$(jq -r '
+    out="$(jq -r "$JQ_LIB"'
       def fail($i; $msg): error("rules[\($i)]: \($msg)");
-      def full($re): test("\\A(?:" + $re + ")\\z");
       def chk($i; $v; $re; $name):
         if $v == null then null
         elif ($v | type) == "string" and ($v | full($re)) then $v
         else fail($i; "\($name) が不正です: \($v | tojson)") end;
-      def valid_prefix($max):
-        (. == null) or (full("[0-9]{1,3}") and (tonumber <= $max));
-      def ipv4: (split(".") | length == 4 and all(.[]; full("[0-9]{1,3}") and (tonumber <= 255)));
-      def ipv6:
-        if full("[0-9A-Fa-f:]{2,39}") | not then false
-        elif (split("::") | length) > 2 then false
-        elif test("::") then
-          (split("::") | map(if . == "" then [] else split(":") end)) as $parts |
-          ($parts | add | length) <= 7 and all($parts[][]; full("[0-9A-Fa-f]{1,4}"))
-        else (split(":") | length == 8 and all(.[]; full("[0-9A-Fa-f]{1,4}"))) end;
-      def cidr($fam):
-        (split("/")) as $p |
-        ($p | length) <= 2 and
-        (if $fam == "ipv6" then ($p[0] | ipv6) and ($p[1] | valid_prefix(128))
-         else ($p[0] | ipv4) and ($p[1] | valid_prefix(32)) end);
       def chk_cidr($i; $v; $fam; $name):
         if $v == null then null
         elif ($v | type) == "string" and ($v | cidr($fam)) then $v

@@ -38,6 +38,29 @@ expect_fail "executed plan rejected"     bash "$PT" verify ex.json --plan-id "$I
 jq '.plan.preserve_cidrs_v4=[]|.plan.preserve_interfaces=[]' plan.json > np.json
 expect_fail "no preserved route rejected" bash "$PT" verify np.json --plan-id "$(bash "$PT" id np.json)"
 
+# 有効期限が UNIX 時刻 0（1970-01-01）でも期限切れとして拒否すること
+jq '.plan.expires_at="1970-01-01T00:00:00Z"' plan.json > epoch.json
+expect_fail "epoch expiry rejected"       bash "$PT" verify epoch.json --plan-id "$(bash "$PT" id epoch.json)"
+# 有効期限が文字列でなければ拒否すること
+jq '.plan.expires_at=0' plan.json > expnum.json
+expect_fail "non-string expiry rejected"  bash "$PT" verify expnum.json --plan-id "$(bash "$PT" id expnum.json)"
+
+# 維持経路は、正しい CIDR / インターフェース名だけを数え、不正な値があれば拒否すること
+for keep in '.plan.preserve_cidrs_v4=[null]|.plan.preserve_interfaces=[]' \
+            '.plan.preserve_cidrs_v4=["not-a-cidr"]' \
+            '.plan.preserve_cidrs_v6=["::::/64"]' \
+            '.plan.preserve_interfaces={"a":"tailscale0"}' \
+            '.plan.preserve_interfaces=["eth0;id"]'; do
+    jq "$keep" plan.json > keep.json
+    expect_fail "invalid preserved route rejected: $keep" bash "$PT" verify keep.json --plan-id "$(bash "$PT" id keep.json)"
+done
+
+# seal は複数文書の入力を拒否し、ファイルを書き換えないこと
+{ cat plan.json; echo '{"plan":{}}'; } > sealmulti.json
+before="$(sha256sum sealmulti.json)"
+expect_fail "seal rejects multiple JSON documents" bash "$PT" seal sealmulti.json --exec apply.sh --rollback rollback.sh
+if [ "$before" = "$(sha256sum sealmulti.json)" ]; then ok "seal left the file unchanged"; else ng "seal modified a rejected file"; fi
+
 # lifecycle 変更で Plan ID が変わらないこと
 jq '.lifecycle.status="approved"' plan.json > ap.json
 if [ "$ID" = "$(bash "$PT" id ap.json)" ]; then ok "plan-id stable across lifecycle"; else ng "plan-id changed on status transition"; fi
@@ -71,6 +94,18 @@ for bad in '{"chain":"X; touch /tmp/pwn","action":"DROP"}' \
         ok "unsafe rule rejected: $bad"
     fi
 done
+# false を各フィールドで個別に拒否すること（既定値に化けない）
+for f in family chain interface_in interface_out protocol source destination destination_port conntrack_states action comment; do
+    printf '{"plan":{"rules":[{"chain":"C","action":"DROP","%s":false}]}}' "$f" > f.json
+    if bash "$PT" rules f.json >/dev/null 2>&1; then ng "false accepted for $f"; else ok "false rejected for $f"; fi
+done
+
+# 同じ文書の中で「正しいルール → 不正なルール」の順でも、非ゼロ終了かつ何も出力しないこと
+printf '{"plan":{"rules":[{"chain":"C","action":"ACCEPT"},{"chain":"C","action":"BOGUS"},{"chain":"C","action":"DROP"}]}}' > mixed.json
+if out="$(bash "$PT" rules mixed.json 2>/dev/null)"; then ng "mixed valid/invalid rules accepted"
+elif [ -n "$out" ]; then ng "partial output for mixed valid/invalid rules"
+else ok "mixed valid/invalid rules rejected with no output"; fi
+
 # rules が配列でなければ拒否すること
 printf '{"plan":{"rules":false}}' > rf.json
 if bash "$PT" rules rf.json >/dev/null 2>&1; then ng "non-array rules accepted"; else ok "non-array rules rejected"; fi
