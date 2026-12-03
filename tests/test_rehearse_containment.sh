@@ -13,7 +13,10 @@ cat > "$STUB/iptables" <<'EOF'
 #!/usr/bin/env bash
 d="$STUB_STATE/$(basename "$0")"; mkdir -p "$d"
 if [ "$*" = "-m conntrack --help" ]; then echo "  --ctstate"; exit 0; fi
+if [ "${1:-}" = "-w" ]; then shift 2; fi
 case "${1:-}" in
+    -S) [ -n "${STUB_LIST_FAIL:-}" ] && exit 4
+        echo "-P INPUT ACCEPT"; for f in "$d"/*; do [ -e "$f" ] && echo "-N $(basename "$f")"; done; exit 0 ;;
     -N) [ -e "$d/$2" ] && exit 1; : > "$d/$2" ;;
     -X) rm -f "$d/$2" ;;
     -nL) [ -e "$d/$2" ] ;;
@@ -43,6 +46,7 @@ gone(){ local pid="$1"; [ -n "$pid" ] || return 1; for _ in 1 2 3 4 5; do kill -
 
 echo 'iptables -N IR_CONTAINMENT_IN' > "$TMP/apply.sh"
 echo 'exit 3' > "$TMP/apply_fail.sh"
+printf 'sleep 30\niptables -N IR_CONTAINMENT_IN\n' > "$TMP/apply_slow.sh"
 
 # --- 引数 ---
 reset_state
@@ -92,6 +96,22 @@ reset_state
 printf 'yes\n' | run --execute --apply "$TMP/apply.sh" --timeout 60 >"$TMP/o5" 2>&1
 expect_rc "wrong confirmation aborts" 1 $?
 if [ ! -e "$STUB_STATE/iptables/IR_CONTAINMENT_IN" ]; then ok "nothing applied without confirmation"; else ng "nothing applied without confirmation"; fi
+
+# --- 適用が時間制限（timeout/3）を超えたら、止めてから戻す（期限後にルールが入らない）---
+reset_state
+printf 'REHEARSE-EXECUTE\n' | run --execute --apply "$TMP/apply_slow.sh" --timeout 60 >"$TMP/o6" 2>&1
+expect_rc "slow apply is stopped" 1 $?
+sleep 12
+if [ ! -e "$STUB_STATE/iptables/IR_CONTAINMENT_IN" ]; then ok "no chain added after apply limit"; else ng "no chain added after apply limit"; fi
+pid="$(deadman_pid "$TMP/o6")"; gone "$pid" && ok "deadman cancelled after slow-apply rollback" || { ng "deadman cancelled after slow-apply rollback"; kill -- "-$pid" 2>/dev/null; }
+
+# --- 照会できなければ「消えた」と判定せず、タイマーを残す ---
+reset_state
+printf 'REHEARSE-EXECUTE\nOK\n' | STUB_LIST_FAIL=1 run --execute --apply "$TMP/apply.sh" --timeout 60 >"$TMP/o7" 2>&1
+expect_rc "list failure is not success" 1 $?
+pid="$(deadman_pid "$TMP/o7")"
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then ok "deadman kept when listing fails"; else ng "deadman kept when listing fails"; fi
+[ -n "$pid" ] && kill -- "-$pid" 2>/dev/null
 
 echo "  --- rehearse: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

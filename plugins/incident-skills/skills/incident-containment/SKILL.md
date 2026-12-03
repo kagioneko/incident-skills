@@ -710,45 +710,6 @@ fi
 
 使えない場合は、ホスト側での隔離を避け、管理プレーン側から実施する。
 
-##### 適用前の必須検証: デッドマンスイッチ
-
-> [!IMPORTANT]
-> **締め出されても、放っておけば戻る仕掛けを、適用の前に入れる。**
-> 実測で、これが唯一の復旧手段になった。
-
-```bash
-# ロールバックスクリプトを先に用意しておく
-RB=/root/ir_backup/rollback.sh
-[ -f "$RB" ] && [ -r "$RB" ] || { echo "FATAL: $RB がありません。適用しない" >&2; exit 1; }
-
-# 専用の名前で登録し、その名前で確認・取消する。
-# pkill -f 'sleep 600' のような文字列一致は、無関係なプロセスまで止め得るので使わない。
-DEADMAN_UNIT="ir-rollback-$(date +%Y%m%d%H%M%S)"
-systemd-run --unit="$DEADMAN_UNIT" --on-active=600 --timer-property=AccuracySec=1s \
-    /bin/bash "$RB" \
-  || { echo "FATAL: デッドマンスイッチを登録できません。適用しない" >&2; exit 1; }
-systemctl is-active --quiet "$DEADMAN_UNIT.timer" \
-  || { echo "FATAL: タイマーが動いていません。適用しない" >&2; exit 1; }
-echo "10分後に自動ロールバックします（unit: $DEADMAN_UNIT）"
-echo "  実行ログ:   journalctl -u $DEADMAN_UNIT.service"
-echo "  入れなくなったら: 何もせず10分待つ"
-echo "  取消は、§4 の検証（管理接続だけでなく隔離が効いていること）が済んでから:"
-echo "    systemctl stop $DEADMAN_UNIT.timer"
-```
-
-systemd が無い環境では `at`（`echo "bash $RB" | at now + 10 minutes` → `atq` で確認 → `atrm <番号>` で取消）を使う。
-どちらも、ジョブを**名前や番号で**確認・取消できることが要点。
-
-> [!WARNING]
-> **自動ロールバックが発火すると、隔離は解除される。** 攻撃者の経路も再開し得る。
-> 戻ったら、それを前提に次の手を考える（管理プレーン側での隔離など）。
-
-**ログインセッションから独立した仕組みで登録することは必須。** 締め出しで親シェルが死んでも、
-ロールバックだけは生き残る必要がある。
-
-実測では（当時は `setsid nohup` 版）、これが**唯一の復旧手段**だった。2回のテストで2回とも自動発火し、
-残骸チェーン0で完全復旧している。
-
 ##### 変数の確定
 
 ```bash
@@ -786,6 +747,65 @@ for T in iptables ip6tables; do
     done
 done
 ```
+
+##### 適用直前: デッドマンスイッチ
+
+> [!IMPORTANT]
+> **登録は、変数の確定・既存チェーンの検査・承認がすべて済み、ルールを入れる直前に行う。**
+> 登録してから適用までの間に調査や対話を挟むと、適用前にタイマーが発火して空振りし、
+> そのあとデッドマンなしで隔離が入り得る。登録から時間がたったら、取り消して登録し直す。
+> 適用は下の IPv4 / IPv6 のブロックを続けて実行し、途中で止まったら残り時間を確認する
+> （`systemctl list-timers "$DEADMAN_UNIT.timer"`）。
+
+> [!IMPORTANT]
+> **締め出されても、放っておけば戻る仕掛けを、適用の前に入れる。**
+> 実測で、これが唯一の復旧手段になった。
+
+```bash
+# ロールバックスクリプトを先に用意しておく
+RB=/root/ir_backup/rollback.sh
+[ -f "$RB" ] && [ -r "$RB" ] || { echo "FATAL: $RB がありません。適用しない" >&2; exit 1; }
+
+# 専用の名前で登録し、その名前で確認・取消する。
+# pkill -f 'sleep 600' のような文字列一致は、無関係なプロセスまで止め得るので使わない。
+DEADMAN_UNIT="ir-rollback-$(date +%Y%m%d%H%M%S)"
+systemd-run --unit="$DEADMAN_UNIT" --on-active=600 --timer-property=AccuracySec=1s \
+    /bin/bash "$RB" \
+  || { echo "FATAL: デッドマンスイッチを登録できません。適用しない" >&2; exit 1; }
+systemctl is-active --quiet "$DEADMAN_UNIT.timer" \
+  || { echo "FATAL: タイマーが動いていません。適用しない" >&2; exit 1; }
+echo "10分後に自動ロールバックします（unit: $DEADMAN_UNIT）"
+echo "  実行ログ:   journalctl -u $DEADMAN_UNIT.service"
+echo "  入れなくなったら: 何もせず10分待つ"
+echo "  取消は、§4 の検証（管理接続だけでなく隔離が効いていること）が済んでから:"
+echo "    systemctl stop $DEADMAN_UNIT.timer"
+```
+
+systemd が無い環境では `at` を使う。ただし `atq` に載っていることは、実行される保証ではない
+（`atd` が止まっていてもジョブはキューに残る）。次をすべて確認する。
+
+```bash
+# atd が動いていること（systemd が無い環境では pgrep -x atd 等で）
+pgrep -x atd >/dev/null || { echo "FATAL: atd が動いていません。適用しない" >&2; exit 1; }
+# 平時に、無害なジョブが実際に発火することを演習で確かめておく
+JOB_OUT="$(echo "bash $RB >> /root/ir_backup/rollback.log 2>&1" | at now + 10 minutes 2>&1)" \
+  || { echo "FATAL: at に登録できません。適用しない" >&2; exit 1; }
+echo "$JOB_OUT"          # ジョブ番号と予定時刻を控える
+atq                      # 番号と時刻が一致することを確認
+# 取消は §4 の検証後に: atrm <番号>
+```
+
+どちらも、ジョブを**名前や番号で**確認・取消でき、実行ログが残ることが要点。
+
+> [!WARNING]
+> **自動ロールバックが発火すると、隔離は解除される。** 攻撃者の経路も再開し得る。
+> 戻ったら、それを前提に次の手を考える（管理プレーン側での隔離など）。
+
+**ログインセッションから独立した仕組みで登録することは必須。** 締め出しで親シェルが死んでも、
+ロールバックだけは生き残る必要がある。
+
+実測では（当時は `setsid nohup` 版）、これが**唯一の復旧手段**だった。2回のテストで2回とも自動発火し、
+残骸チェーン0で完全復旧している。
 
 ##### IPv4
 
@@ -839,8 +859,11 @@ iptables -I FORWARD 1 -j IR_CONTAINMENT_FWD
 > **IPv4 の CIDR を `ip6tables` に渡さない。** ルールが無効になり、
 > 許可が1つも成立しないまま DROP だけが効いて締め出される。
 >
-> **`ipv6-icmp` を落とさない。** NDP（近隣探索）と PMTUD に必須。
+> **NDP（近隣探索）と PMTUD に必要な ICMPv6 は落とさない。**
 > ここを DROP すると、許可ルールが正しくても通信が成立しない。
+> ただし ICMPv6 を種類を問わず通すと、Echo（ping）などデータを運べるメッセージも通る。
+> 下の例は、エラー通知（1〜4）と NDP（133〜136）に種類を絞っている。
+> 絞らない設計にするなら、その残存経路を Plan と報告に書き、承認の対象にする。
 
 ```bash
 # IPv6 の許可元が未確定なら、勝手に進まない
@@ -859,7 +882,9 @@ fi
 ip6tables -N IR_CONTAINMENT_IN
 ip6tables -A IR_CONTAINMENT_IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 ip6tables -A IR_CONTAINMENT_IN -i lo -j RETURN
-ip6tables -A IR_CONTAINMENT_IN -p ipv6-icmp -j RETURN
+for t in 1 2 3 4 133 134 135 136; do   # エラー通知と NDP だけ（Echo 等は通さない）
+    ip6tables -A IR_CONTAINMENT_IN -p ipv6-icmp --icmpv6-type "$t" -j RETURN
+done
 [ -n "$ADMIN_V6" ] && ip6tables -A IR_CONTAINMENT_IN \
     -s "$ADMIN_V6" -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW -j RETURN
 [ -n "$TS_NODE_V6" ] && ip6tables -A IR_CONTAINMENT_IN \
@@ -870,7 +895,9 @@ ip6tables -A IR_CONTAINMENT_IN -j DROP
 ip6tables -N IR_CONTAINMENT_OUT
 ip6tables -A IR_CONTAINMENT_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -o lo -j RETURN
-ip6tables -A IR_CONTAINMENT_OUT -p ipv6-icmp -j RETURN
+for t in 1 2 3 4 133 134 135 136; do   # エラー通知と NDP だけ（Echo 等は通さない）
+    ip6tables -A IR_CONTAINMENT_OUT -p ipv6-icmp --icmpv6-type "$t" -j RETURN
+done
 [ -n "$TS_NODE_V6" ] && ip6tables -A IR_CONTAINMENT_OUT -o "$TS_IF" -d "$TS_NODE_V6" -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -p udp --sport "$TS_PORT" -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -p tcp --dport 443   -j RETURN
@@ -882,7 +909,9 @@ ip6tables -A IR_CONTAINMENT_OUT -j DROP
 
 ip6tables -N IR_CONTAINMENT_FWD
 ip6tables -A IR_CONTAINMENT_FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-ip6tables -A IR_CONTAINMENT_FWD -p ipv6-icmp -j RETURN
+for t in 1 2 3 4; do                   # 転送はエラー通知だけ
+    ip6tables -A IR_CONTAINMENT_FWD -p ipv6-icmp --icmpv6-type "$t" -j RETURN
+done
 ip6tables -A IR_CONTAINMENT_FWD -j DROP
 
 ip6tables -I INPUT   1 -j IR_CONTAINMENT_IN
@@ -898,9 +927,10 @@ ip6tables -I FORWARD 1 -j IR_CONTAINMENT_FWD
 > | 例外 | 用途 | 残るリスク | 絞り方 |
 > |---|---|---|---|
 > | `443/tcp`（宛先無制限） | Tailscale DERP・制御 | C2・持ち出しが 443 で通る | DERP / 制御サーバーの宛先に絞れるなら絞る |
-> | `53/udp,tcp` | DNS | DNS トンネル・別の DNS サーバー経由の通信 | `DNS_V4` / `DNS_V6` で使うリゾルバだけに |
+> | `53/udp,tcp` | DNS | DNS トンネル（指定したリゾルバ経由でも、再帰問い合わせで外へ出られるので残る） | `DNS_V4` / `DNS_V6` で使うリゾルバだけに（直接の外部 DNS は防げるが、トンネルは消えない） |
 > | `123/udp` | NTP | NTP に見せかけた通信 | `NTP_V4` / `NTP_V6` で設定済みサーバーだけに |
 > | `3478/udp`・待受ポートからの UDP | STUN・直接接続 | 宛先無制限の UDP | 宛先を絞れないことを明示 |
+> | ICMPv6（種類を絞らない場合） | NDP・PMTUD | Echo 等でデータを運べる。FORWARD でも残る | 必要な種類（1〜4・133〜136）だけに絞る |
 >
 > **Plan と報告に、全例外の宛先・用途・残るリスクを列挙する。**
 > 宛先を絞れない例外は、その範囲ごと承認の対象にする。**黙って開けない。**

@@ -43,30 +43,31 @@ done
 #   (3) 実環境での動作: モデルセッションで実際に止まることの確認。doctor では検査できない
 [ "$AUTO_INVOCATION_CONTROL" = verified ] && ok 'automatic-invocation control exists in runtime spec (adapter); real-session behaviour is NOT tested here, see RUNTIME_SUPPORT.md' || warn 'automatic-invocation control UNKNOWN; privileged skills must remain opt-in'
 
-# Claude Code: 1行目の "---" から閉じの "---" までの frontmatter の最上位に
-# disable-model-invocation: true が1つだけあり、他の値の同名キーが無いこと
+# 完全な YAML パーサーは使えない前提なので、曖昧なものは合格にしない方針で検査する。
+#   - キー名は、引用されていても・フロー形式の中でも・どこに書かれていても数える
+#   - 数がちょうど1で、その1行が期待どおりの素の形のときだけ合格
+#   - アンカー・エイリアス・マージキー・タグ（& * << !!）があれば不合格
+# Claude Code: 1行目の "---" から閉じの "---" までの frontmatter に
+#   disable-model-invocation: true がちょうど1行
 claude_frontmatter_ok() {
   awk 'NR == 1 { if ($0 !~ /^---[[:space:]]*$/) exit 1; next }
     /^---[[:space:]]*$/ { closed = 1; exit }
-    /^disable-model-invocation:/ {
+    /(^|[[:space:]{,])[&*!]|<</ { bad = 1 }
+    /disable-model-invocation/ {
       n++
       if ($0 ~ /^disable-model-invocation:[[:space:]]*true[[:space:]]*$/) t++
     }
-    END { if (!closed || n != 1 || t != 1) exit 1 }' "$1"
+    END { if (!closed || bad || n != 1 || t != 1) exit 1 }' "$1"
 }
 
-# Codex: 最上位キー policy: の下（2文字インデント）に
-# allow_implicit_invocation: false が1つだけあり、policy: が1回だけ・他に同名キーが無いこと
+# Codex: 最上位の素の "policy:" がちょうど1行、その直下（2文字インデント）に
+#   allow_implicit_invocation: false がちょうど1行。ファイル中の同名の記述は他に無いこと
 codex_policy_ok() {
-  awk '/^[^[:space:]#][^:]*:/ {
-      key = $0; sub(/:.*/, "", key)
-      if (key == "policy") {
-        npol++
-        if ($0 !~ /^policy:[[:space:]]*$/) bad = 1
-        inpol = 1
-      } else inpol = 0
-      next
+  awk '/(^|[[:space:]{,])[&*!]|<</ { bad = 1 }
+    /policy/ && /^[^[:space:]#]/ && $0 !~ /^(interface|[A-Za-z_]+_policy):/ {
+      if ($0 ~ /^["\047]?policy["\047]?[[:space:]]*:/) npol++
     }
+    /^[^[:space:]#][^:]*:/ { inpol = ($0 ~ /^policy:[[:space:]]*$/); next }
     /allow_implicit_invocation/ {
       n++
       if (inpol && $0 ~ /^  allow_implicit_invocation:[[:space:]]*false[[:space:]]*$/) f++

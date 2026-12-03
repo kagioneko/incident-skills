@@ -12,7 +12,9 @@
 #       環境チェックに失敗した場合・隔離チェーンが既にある場合は、適用に進まない。
 #       順序は「タイマー設置 → 稼働確認 → 適用 → 接続確認 → ロールバック →
 #       消えたことの確認 → タイマー解除」。タイマーは自分のロールバックが
-#       終わるまで解除しない（既定 300 秒、60〜1800 秒）。
+#       終わるまで解除しない（既定 300 秒、60〜1800 秒）。適用スクリプトには
+#       タイマーの3分の1の時間制限をかけ、超えたら止めてから戻す。
+#       ルール一覧を照会できない・ロールバックが失敗した場合は、タイマーを解除しない。
 #
 # なぜ必要か:
 #   本スキルの iptables コードは査読を3周し、構文チェックも通したうえで、
@@ -73,7 +75,7 @@ echo
 
 # ---------------------------------------------------------------------
 echo "=== 1. 必要なコマンド ==="
-for c in iptables ip6tables ss ip; do
+for c in iptables ip6tables ss ip timeout; do
     if command -v "$c" >/dev/null 2>&1; then ok "$c"; else warn "$c がありません"; fi
 done
 if command -v setsid >/dev/null 2>&1 && command -v nohup >/dev/null 2>&1; then
@@ -311,13 +313,20 @@ chmod 700 "$ROLLBACK"
 # ssh が切れてこのスクリプトが終了しても、タイマーは残って戻す。
 
 chains_left() {
-    local T C
+    # 各 family のルール一覧を取得できたときだけ「無い」と判定する。
+    # 取得できなければ（ロック競合・権限・バックエンドの失敗）非ゼロを返す。
+    local T C rules
     for T in iptables ip6tables; do
         command -v "$T" >/dev/null 2>&1 || continue
+        if ! rules="$($T -w 5 -S 2>/dev/null)"; then
+            echo "$T:照会失敗"
+            return 1
+        fi
         for C in IR_CONTAINMENT_IN IR_CONTAINMENT_OUT IR_CONTAINMENT_FWD; do
-            if $T -nL "$C" >/dev/null 2>&1; then echo "$T:$C"; fi
+            if printf '%s\n' "$rules" | grep -qx -- "-N $C"; then echo "$T:$C"; fi
         done
     done
+    return 0
 }
 
 echo
@@ -340,8 +349,15 @@ cancel_deadman() {
 }
 
 do_rollback() {
-    bash "$ROLLBACK"
-    local left; left="$(chains_left)"
+    if ! bash "$ROLLBACK"; then
+        echo "★ ロールバックスクリプトが失敗しました。デッドマンスイッチは解除しません。" >&2
+        return 1
+    fi
+    local left
+    if ! left="$(chains_left)"; then
+        echo "★ ルール一覧を照会できません（$left）。消えたか確認できないので、デッドマンスイッチは解除しません。" >&2
+        return 1
+    fi
     if [ -n "$left" ]; then
         echo "★ ロールバック後もチェーンが残っています: $left" >&2
         echo "  デッドマンスイッチは解除しません。手で確認してください。" >&2
@@ -354,14 +370,20 @@ do_rollback() {
 echo
 echo "適用します: $APPLY"
 echo "[$(date -Is)] 適用開始 $APPLY" >> "$LOG"
-if ! bash "$APPLY"; then
-    echo "★ 適用スクリプトが失敗しました。すぐにロールバックします。" >&2
+# 適用には時間制限をかける（タイマーの3分の1）。制限を超えたら適用を止めてから戻す。
+# 制限がないと、タイマーが先に発火（空振り）したあとで隔離だけが入り得る。
+APPLY_LIMIT=$(( TIMEOUT / 3 ))
+APPLY_START=$(date +%s)
+if ! timeout --kill-after=5 "$APPLY_LIMIT" bash "$APPLY"; then
+    echo "★ 適用スクリプトが失敗したか、${APPLY_LIMIT}秒以内に終わりませんでした。止めてからロールバックします。" >&2
     if do_rollback; then cancel_deadman; fi
     exit 1
 fi
 echo "[$(date -Is)] 適用終了" >> "$LOG"
 
-ANSWER_LIMIT=$(( TIMEOUT - 30 ))
+# 接続確認の待ち時間は、適用にかかった時間を差し引き、タイマーより30秒早く終える
+ANSWER_LIMIT=$(( TIMEOUT - ($(date +%s) - APPLY_START) - 30 ))
+[ "$ANSWER_LIMIT" -ge 5 ] || ANSWER_LIMIT=5
 echo
 echo "→ 別端末から接続できるか、Tailscale 等の維持経路が生きているかを確認してください。"
 echo "  確認できたら OK と入力（${ANSWER_LIMIT}秒以内）。入れない・分からない場合は NG。"

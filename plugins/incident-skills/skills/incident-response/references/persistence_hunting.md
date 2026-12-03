@@ -45,16 +45,36 @@ echo "ssh-ed25519 AAAA..." >> /usr/.system/.ssh/authorized_keys
 `/home` などが別マウントなら、そこは探索されない。マウントを列挙して個別に探す。
 
 ```bash
-# ローカルのファイルシステムを列挙し、それぞれの中を -xdev で探す
-findmnt -rn -t ext2,ext3,ext4,xfs,btrfs,zfs -o TARGET | while IFS= read -r m; do
-    find "$m" -xdev -type f -name 'authorized_keys*' 2>/dev/null
-done | sort -u
+# すべてのマウントを列挙し、種類ごとに「探す / 除外（理由つき）」を記録してから、それぞれを -xdev で探す
+findmnt -rn -o TARGET,FSTYPE > "$OUT/mounts.txt"
+while read -r m t; do
+    case "$t" in
+        proc|sysfs|cgroup*|devpts|mqueue|debugfs|tracefs|securityfs|pstore|bpf|configfs|fusectl|autofs|binfmt_misc)
+            printf '%s\t%s\t除外（擬似ファイルシステム）\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"; continue ;;
+        nfs*|cifs|smb*|sshfs|fuse.*)
+            printf '%s\t%s\t未探索（ネットワーク/FUSE。必要なら別途）\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"; continue ;;
+    esac
+    printf '%s\t%s\t探索\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"
+    find "$m" -xdev -type f -name 'authorized_keys*' 2>>"$OUT/authkeys_find_errors.txt"
+done < "$OUT/mounts.txt" | sort -u > "$OUT/authkeys_found.txt"
+# overlay（コンテナ）・tmpfs も探索対象に入る。探索エラーは authkeys_find_errors.txt に残る
 ```
 
 さらに `AuthorizedKeysFile` は任意の名前を指定でき、`Match` ブロックでユーザーごとに変えられる。
-`sshd -T` は既定の条件での実効値しか見せないので、`Match` の条件ごとに
-`sshd -T -C user=<名前>,host=<host>,addr=<addr>` で確認し、設定された名前のファイルも探す。
-探索できなかった範囲（ネットワークマウント・権限不足など）は記録する。
+`sshd -T` は既定の条件での実効値しか見せないので、`Match` の条件ごとに `-C` で接続条件を与えて確認し、
+設定された名前のファイルも探す。`Match LocalAddress` / `LocalPort` / `RDomain` を使っている場合は、
+それに対応する `laddr` / `lport` / `rdomain` も与えないと評価できない。
+
+```bash
+# host は接続元クライアントの名前、addr は接続元アドレス、laddr / lport は接続先（このサーバー側）
+if ! sshd -T -C 'user=admin1,host=client.example,addr=203.0.113.10,laddr=192.0.2.10,lport=2222' \
+        > "$OUT/sshd_T_admin1_2222.txt" 2> "$OUT/sshd_T_admin1_2222.err"; then
+    echo "この条件は評価できなかった（未確認として記録）"; cat "$OUT/sshd_T_admin1_2222.err"
+fi
+```
+
+評価に失敗した条件は「確認済み」に数えず、未確認として記録する。
+探索できなかった範囲（ネットワークマウント・権限不足など）も記録する。
 
 `-o`（UID重複の許可）が付いた `usermod` は、正当な用途がほぼない。
 **`/etc/passwd` に root 以外の UID 0 があれば、それだけで所見になる。**
@@ -102,6 +122,8 @@ for cid in $(docker ps -aq); do
     docker inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Image}}' \
         "$cid" > "$OUT/docker/cmd_${cid}.txt"
 done
+# 注意: HostConfig（ログドライバーのトークン等）や Cmd / Entrypoint にも秘密が入り得る。
+#       この限定取得も秘密を取り除くものではないので、出力は機密証拠として扱う。
 # 全文（Env の値を含む）が必要なら、秘密を含む原証拠として扱い、
 # クリーンな保管先へ直接送る・アクセス制限・暗号化をしたうえで取る
 cp /etc/docker/daemon.json "$OUT/docker/" 2>/dev/null

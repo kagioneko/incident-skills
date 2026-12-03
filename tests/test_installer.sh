@@ -55,6 +55,18 @@ D4="$TMP/doc-codex2"; cp -R "$TMP/doc-codex-base" "$D4"
 f="$D4/incident-cleanup/agents/openai.yaml"
 printf 'policy:\n  allow_implicit_invocation: false\npolicy:\n  allow_implicit_invocation: true\n' > "$f"
 check doctor_fails codex "$D4"
+D5="$TMP/doc-claude3"; cp -R "$CLAUDE_TARGET" "$D5"
+f="$D5/incident-cleanup/SKILL.md"
+awk 'NR==2{print "\"disable-model-invocation\": false"} {print}' "$f" > "$f.t" && mv "$f.t" "$f"
+check doctor_fails claude-code "$D5"
+D6="$TMP/doc-codex3"; cp -R "$TMP/doc-codex-base" "$D6"
+f="$D6/incident-cleanup/agents/openai.yaml"
+printf '"policy": {allow_implicit_invocation: true}\n' >> "$f"
+check doctor_fails codex "$D6"
+D7="$TMP/doc-codex4"; cp -R "$TMP/doc-codex-base" "$D7"
+f="$D7/incident-cleanup/agents/openai.yaml"
+printf 'x: &a\n  allow: 1\n' >> "$f"
+check doctor_fails codex "$D7"
 "$ROOT/doctor.sh" --runtime codex --target "$TMP/doc-codex-base" > "$TMP/doc-ok.txt"
 check grep -q 'Summary: 0 failure' "$TMP/doc-ok.txt"
 check grep -q 'NOT tested here' "$TMP/doc-ok.txt"
@@ -90,6 +102,17 @@ if [ "$(id -u)" -ne 0 ]; then
   check test "$(snapshot "$FAIL_TARGET")" = "$before"
   check test -z "$(find "$FAIL_TARGET" -maxdepth 1 -name '.incident-skills-stage.*')"
 fi
+
+# (b2) 切り替えた後で失敗（マニフェストを置けない）→ 切り替えた分を旧版へ戻す
+mv "$FAIL_TARGET/.incident-skills-install.tsv" "$TMP/manifest.keep"
+mkdir -p "$FAIL_TARGET/.incident-skills-install.tsv/block"
+before_b2="$(snapshot "$FAIL_TARGET")"
+if "$ROOT/install.sh" --runtime claude-code --target "$FAIL_TARGET" --apply --force > "$TMP/f2b.txt" 2>&1; then check false; else check true; fi
+if grep -q '^Installed' "$TMP/f2b.txt"; then check false; else check true; fi
+check test "$(snapshot "$FAIL_TARGET")" = "$before_b2"
+check test -z "$(find "$FAIL_TARGET" -maxdepth 1 -name '.incident-skills-stage.*')"
+check test -z "$(find "$FAIL_TARGET/incident-cleanup" -mindepth 1 -maxdepth 1 -name 'incident-*')"
+rm -rf "$FAIL_TARGET/.incident-skills-install.tsv"; mv "$TMP/manifest.keep" "$FAIL_TARGET/.incident-skills-install.tsv"
 
 # (c) 正常な --force は入れ替わり、作業用ディレクトリを残さない
 "$ROOT/install.sh" --runtime claude-code --target "$FAIL_TARGET" --apply --force > "$TMP/f3.txt"

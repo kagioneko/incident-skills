@@ -113,9 +113,14 @@ rollback_and_die() {
   msg=$1
   for skill in $SWITCHED; do
     dst="$TARGET/$skill"
-    rm -rf -- "$dst" || true
+    # 新版を消せなかったら、旧版は退避先に残したまま失敗として報告する
+    # （消し残しの中へ旧版を移動してしまわないように、mv -T で「その名前に置く」）
+    if [ -e "$dst" ] && ! rm -rf -- "$dst"; then
+      printf 'ERROR: could not remove new %s; previous version kept at %s\n' "$dst" "$STAGE/old/$skill" >&2
+      continue
+    fi
     if [ -e "$STAGE/old/$skill" ]; then
-      mv -- "$STAGE/old/$skill" "$dst" || printf 'ERROR: could not restore %s (left at %s)\n' "$dst" "$STAGE/old/$skill" >&2
+      mv -T -- "$STAGE/old/$skill" "$dst" || printf 'ERROR: could not restore %s (left at %s)\n' "$dst" "$STAGE/old/$skill" >&2
     fi
   done
   if [ -d "$STAGE/old" ] && [ -n "$(ls -A "$STAGE/old" 2>/dev/null)" ]; then
@@ -149,11 +154,11 @@ trap - EXIT
 for skill in $skills; do
   dst="$TARGET/$skill"
   if [ -e "$dst" ]; then
-    mv -- "$dst" "$STAGE/old/$skill" || rollback_and_die "cannot move aside previous $dst"
+    mv -T -- "$dst" "$STAGE/old/$skill" || rollback_and_die "cannot move aside previous $dst"
   fi
   SWITCHED="$SWITCHED $skill"
-  mv -- "$STAGE/new/$skill" "$dst" || rollback_and_die "cannot install $dst"
+  mv -T -- "$STAGE/new/$skill" "$dst" || rollback_and_die "cannot install $dst"
 done
-mv -- "$tmp_manifest" "$TARGET/.incident-skills-install.tsv" || rollback_and_die 'cannot install manifest'
+mv -T -- "$tmp_manifest" "$TARGET/.incident-skills-install.tsv" || rollback_and_die 'cannot install manifest'
 cleanup_stage || printf 'WARNING: could not remove staging directory %s\n' "$STAGE" >&2
 note "Installed. Run: $ROOT/doctor.sh --runtime $RUNTIME --target $TARGET"
