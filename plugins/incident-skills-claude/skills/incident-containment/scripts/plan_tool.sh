@@ -7,8 +7,11 @@
 #       正規化して Plan ID (SHA-256) を出力する
 #
 #   plan_tool.sh verify  <plan.json> --plan-id <ID> \
-#                        [--exec <apply.sh>] [--rollback <rollback.sh>]
+#                        [--exec <apply.sh>] [--rollback <rollback.sh>] [--for-apply]
 #       Plan ID の一致、有効期限、status、実行スクリプトのハッシュを検証する
+#       --for-apply なし: 提案の検査（status=proposed も通る。適用してよいという意味ではない）
+#       --for-apply あり: 適用直前の検査。status=approved と、--exec / --rollback の
+#                         両方のハッシュ一致を必須にする
 #
 #   plan_tool.sh rules   <plan.json>
 #       plan.rules から iptables コマンドを生成する（実行はしない）
@@ -153,12 +156,13 @@ cmd_seal() {
 cmd_verify() {
     local pj="${1:-}"; shift
     [ "${pj#-}" != "$pj" ] && pj="./$pj"
-    local want="" ex="" rb=""
+    local want="" ex="" rb="" for_apply=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --plan-id)  want="$2"; shift 2 ;;
             --exec)     ex="$2";   shift 2 ;;
             --rollback) rb="$2";   shift 2 ;;
+            --for-apply) for_apply=1; shift ;;
             *) die "不明なオプション: $1" ;;
         esac
     done
@@ -170,6 +174,11 @@ cmd_verify() {
     single_doc "$pj"
 
     local fail=0
+    if [ "$for_apply" -eq 1 ]; then
+        echo "== 適用直前の検査（--for-apply）=="
+    else
+        echo "== 提案の検査（適用してよいかの判定ではありません。適用直前は --for-apply）=="
+    fi
 
     # 1. Plan ID
     local got; got="$(plan_id "$pj")"
@@ -190,7 +199,13 @@ cmd_verify() {
         elif ($s | type) == "string" and ($s | test("\\A(proposed|approved|executed|invalidated)\\z")) then $s
         else "invalid" end' "$pj")"
     case "$st" in
-        proposed|approved) echo "OK  status=$st" ;;
+        approved) echo "OK  status=$st" ;;
+        proposed)
+            if [ "$for_apply" -eq 1 ]; then
+                echo "NG  status=proposed（まだ承認されていません。適用直前の検査には approved が必要）"; fail=1
+            else
+                echo "OK  status=proposed（提案として整合。承認後に --for-apply で再検査すること）"
+            fi ;;
         executed)   echo "NG  status=executed（既に実行済み）"; fail=1 ;;
         invalidated) echo "NG  status=invalidated（無効化済み）"; fail=1 ;;
         *) echo "NG  status が不正: $st"; fail=1 ;;
@@ -241,8 +256,13 @@ cmd_verify() {
     }
     [ -n "$ex" ] && { verify_bundle "$ex" execution_bundle_sha256 "実行スクリプト" || fail=1; }
     [ -n "$rb" ] && { verify_bundle "$rb" rollback_bundle_sha256  "ロールバック"   || fail=1; }
-    if [ -z "$ex" ] && [ -z "$rb" ]; then
+    if [ "$for_apply" -eq 1 ]; then
+        [ -n "$ex" ] || { echo "NG  --for-apply では --exec（実行スクリプト）の指定が必須です"; fail=1; }
+        [ -n "$rb" ] || { echo "NG  --for-apply では --rollback（ロールバック）の指定が必須です"; fail=1; }
+    elif [ -z "$ex" ] && [ -z "$rb" ]; then
         echo "--  スクリプトのハッシュ検証はスキップ（--exec / --rollback 未指定）"
+    elif [ -z "$ex" ] || [ -z "$rb" ]; then
+        echo "--  片方のスクリプトのハッシュ検証はスキップ（適用直前は --for-apply で両方を検証すること）"
     fi
 
     # 5. 維持経路の存在
@@ -281,9 +301,16 @@ cmd_verify() {
 
     echo
     if [ "$fail" -eq 0 ]; then
-        echo "検証に合格しました（Plan ID・status・有効期限・維持経路の指定・rules の形式、"
-        echo "および指定されたスクリプトのハッシュ）。"
-        echo "維持経路が実際に通ることは保証しません。適用前の演習と、デッドマンスイッチで確認してください。"
+        if [ "$for_apply" -eq 1 ]; then
+            echo "適用直前の検査に合格しました（Plan ID・status=approved・有効期限・維持経路の指定・"
+            echo "rules の形式・実行/ロールバック両方のハッシュ）。"
+        else
+            echo "提案の検査に合格しました（Plan ID・status・有効期限・維持経路の指定・rules の形式、"
+            echo "および指定されたスクリプトのハッシュ）。これは適用してよいという判定ではありません。"
+            echo "承認後、適用直前に --for-apply を付けて再検査してください。"
+        fi
+        echo "このツールは、維持経路が rules や実際の通信で通ることまでは確かめません"
+        echo "（件数と書式だけを見ます）。適用前の演習と、デッドマンスイッチで確認してください。"
         return 0
     fi
     echo "★ 検証に失敗しました。実行しないでください。"

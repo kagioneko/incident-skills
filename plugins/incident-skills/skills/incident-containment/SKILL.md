@@ -136,15 +136,21 @@ sha256sum -c plan_bundles.sha256 || { echo "スクリプトが承認時と異な
 > # 実行/ロールバックスクリプトのハッシュを封入し、Plan ID を再計算
 > scripts/plan_tool.sh seal plan.json --exec apply.sh --rollback rollback.sh
 >
-> # 実行直前に検証（ID一致・期限・status・スクリプトのハッシュ・維持経路）
+> # 提案の検査（承認前に整合を確かめる。status=proposed でも通る＝適用可の判定ではない）
+> scripts/plan_tool.sh verify plan.json --plan-id <ID>
+>
+> # 実行直前の検査（status=approved・期限・ID一致・実行/ロールバック両方のハッシュ・維持経路の書式）
 > scripts/plan_tool.sh verify plan.json --plan-id <ID> \
->     --exec apply.sh --rollback rollback.sh
+>     --exec apply.sh --rollback rollback.sh --for-apply
 >
 > # plan.rules から iptables コマンドを生成（実行はしない）
 > scripts/plan_tool.sh rules plan.json
 > ```
 >
-> **`verify` が exit 0 を返したときだけ実行してよい。**
+> **`verify --for-apply` が exit 0 を返したときだけ実行してよい。**
+> `--for-apply` なしの合格は「提案として整合している」という意味しかない。
+> また `verify` は維持経路の件数と書式を見るだけで、rules や実際の通信がその経路を
+> 通すことまでは確かめない。そこは適用前の演習とデッドマンスイッチで確認する。
 > ハッシュの照合を人間や言語モデルが目視で行うのは、照合ではない。
 >
 > `rules` で生成したコマンドを使えば、**承認したプランと実行内容が構造的に一致する。**

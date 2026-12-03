@@ -108,7 +108,7 @@ Layer 5  監査ログ
 | ツール | 何を機械検証するか |
 |---|---|
 | `verify_delete_confirm.sh` | 絶対パス / 通常ファイル / symlink / realpath / 配下のマウント（mountinfo）/ デバイス番号（補助）/ 保護対象 / 提示済み一覧（必須） |
-| `plan_tool.sh verify` | Plan ID / 有効期限 / status / 実行スクリプトのハッシュ / 維持経路の有無 |
+| `plan_tool.sh verify` | Plan ID / 有効期限 / status / 実行スクリプトのハッシュ / 維持経路の書式と件数。適用直前は `--for-apply`（approved と両スクリプトのハッシュを必須化） |
 
 **規則を文章で書くだけでは、モデルの読解に委ねることになる。**
 機械が検証しない規則は、規則ではなく期待である。

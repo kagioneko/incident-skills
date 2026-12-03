@@ -3,9 +3,16 @@
 # rehearse_containment.sh - 封じ込め手順の事前検証（避難訓練）
 #
 # 使い方:
-#   bash rehearse_containment.sh              環境チェックのみ。ファイアウォールを変更しない
-#   bash rehearse_containment.sh --execute    書き込みテスト＋実際に適用してロールバックまで通す
-#                                             ★ 使い捨て環境専用
+#   bash rehearse_containment.sh
+#       環境チェックのみ。ファイアウォールを変更しない。
+#       問題が1件でもあれば exit 1（チェックに通ったときだけ exit 0）
+#
+#   bash rehearse_containment.sh --execute --apply <apply.sh> [--timeout <秒>]
+#       書き込みテスト＋実際に適用してロールバックまで通す。★ 使い捨て環境専用
+#       環境チェックに失敗した場合・隔離チェーンが既にある場合は、適用に進まない。
+#       順序は「タイマー設置 → 稼働確認 → 適用 → 接続確認 → ロールバック →
+#       消えたことの確認 → タイマー解除」。タイマーは自分のロールバックが
+#       終わるまで解除しない（既定 300 秒、60〜1800 秒）。
 #
 # なぜ必要か:
 #   本スキルの iptables コードは査読を3周し、構文チェックも通したうえで、
@@ -24,11 +31,32 @@
 
 set -u
 
-MODE="${1:-check}"
-case "$MODE" in
-    check|--execute) ;;
-    *) echo "使い方: bash rehearse_containment.sh [--execute]" >&2; exit 2 ;;
-esac
+usage_exit() {
+    echo "使い方: bash rehearse_containment.sh [--execute --apply <apply.sh> [--timeout <秒>]]" >&2
+    exit 2
+}
+MODE="check"
+APPLY=""
+TIMEOUT=300
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --execute) MODE="--execute"; shift ;;
+        --apply)   [ $# -ge 2 ] || usage_exit; APPLY="$2"; shift 2 ;;
+        --timeout) [ $# -ge 2 ] || usage_exit; TIMEOUT="$2"; shift 2 ;;
+        *) usage_exit ;;
+    esac
+done
+if [ "$MODE" = "--execute" ]; then
+    [ -n "$APPLY" ] || { echo "--execute には --apply <適用スクリプト> が必要です" >&2; exit 2; }
+    [ -f "$APPLY" ] && [ -r "$APPLY" ] || { echo "適用スクリプトを読めません: $APPLY" >&2; exit 2; }
+    case "$TIMEOUT" in
+        ''|*[!0-9]*) echo "--timeout は秒数（整数）で指定してください: $TIMEOUT" >&2; exit 2 ;;
+    esac
+    { [ "$TIMEOUT" -ge 60 ] && [ "$TIMEOUT" -le 1800 ]; } || {
+        echo "--timeout は 60〜1800 秒にしてください: $TIMEOUT" >&2; exit 2; }
+elif [ -n "$APPLY" ] || [ "$TIMEOUT" != "300" ]; then
+    usage_exit
+fi
 FAIL=0
 WARN_CONNTRACK=0
 
@@ -48,11 +76,15 @@ echo "=== 1. 必要なコマンド ==="
 for c in iptables ip6tables ss ip; do
     if command -v "$c" >/dev/null 2>&1; then ok "$c"; else warn "$c がありません"; fi
 done
-if command -v at >/dev/null 2>&1; then
-    ok "at（デッドマンスイッチ用）"
+if command -v setsid >/dev/null 2>&1 && command -v nohup >/dev/null 2>&1; then
+    ok "setsid / nohup（演習のデッドマンスイッチ用）"
 else
-    warn "at がありません"
-    note "→ ( sleep N && rollback ) & disown での代替が必要"
+    warn "setsid または nohup がありません（演習のデッドマンスイッチを端末から切り離せません）"
+fi
+if command -v at >/dev/null 2>&1 || command -v systemd-run >/dev/null 2>&1; then
+    ok "at または systemd-run（本番のデッドマンスイッチ候補）"
+else
+    note "at も systemd-run もありません。本番では別の方法でタイマーを用意すること"
 fi
 
 # ---------------------------------------------------------------------
@@ -85,8 +117,8 @@ if [ -n "${SSH_CONNECTION:-}" ]; then
     read -r CIP _ SIP SPORT <<< "$SSH_CONNECTION"
     ok "接続元 $CIP → サーバー $SIP:$SPORT"
     if [ "$SPORT" != "22" ]; then
-        warn "SSH ポートが 22 ではありません（$SPORT）"
-        note "→ --dport 22 だけを許可すると再接続できません"
+        note "★ SSH ポートが 22 ではありません（$SPORT）"
+        note "→ --dport 22 だけを許可すると再接続できません。ルールのポートを確認すること"
     fi
 else
     note "SSH 経由ではありません（SSH_CONNECTION なし）"
@@ -172,7 +204,7 @@ echo "════════════════════════�
 if [ "$FAIL" -eq 0 ]; then
     echo " 環境チェック通過"
 else
-    echo " ★ $FAIL 件の問題があります"
+    echo " ★ $FAIL 件の問題があります（解消するまで実適用には進めません）"
 fi
 if [ "$WARN_CONNTRACK" -eq 1 ]; then
     cat <<'CTWARN'
@@ -195,8 +227,18 @@ echo "════════════════════════�
 # =====================================================================
 if [ "$MODE" != "--execute" ]; then
     echo
-    echo "（--execute で実適用テストを行います。使い捨て環境でのみ実行してください）"
-    exit 0
+    echo "（--execute --apply <apply.sh> で実適用テストを行います。使い捨て環境でのみ実行してください）"
+    [ "$FAIL" -eq 0 ] && exit 0
+    exit 1
+fi
+
+# 検査に失敗したまま実適用へ進まない。
+# 既存の隔離チェーンがある場合もここで止まる（演習のロールバックが
+# 本物の隔離を解除してしまわないように）。
+if [ "$FAIL" -ne 0 ]; then
+    echo
+    echo "★ 環境チェックに失敗したため、実適用テストは行いません。"
+    exit 1
 fi
 
 cat <<'CONFIRM'
@@ -258,18 +300,89 @@ RB
 } > "$ROLLBACK" || { echo "ロールバックを書き出せません。中止します" >&2; exit 1; }
 chmod 700 "$ROLLBACK"
 
-echo
-echo "デッドマンスイッチを設置します（180秒後に自動ロールバック）"
-( sleep 180 && bash "$ROLLBACK" ) &
-DEADMAN=$!
-disown 2>/dev/null || true
-echo "  PID $DEADMAN で待機中"
-echo "  接続を確認できたら: kill $DEADMAN"
-echo "  入れなくなったら:   何もせず180秒待つ"
-echo
+# ---- 実適用 ----
+# 1) タイマーを先に設置し、動いていることを確かめる
+# 2) 適用する
+# 3) 別端末からの接続を確かめてもらう
+# 4) このスクリプト自身がロールバックし、チェーンが消えたことを確かめる
+# 5) そのあとでタイマーを解除する（安全網は最後まで外さない）
+#
+# タイマーは setsid で端末のセッションから切り離す。
+# ssh が切れてこのスクリプトが終了しても、タイマーは残って戻す。
 
-echo "→ 適用してください（incident-containment/SKILL.md §5 のコマンド）"
-echo "→ 適用後、別端末から接続を確認"
-echo "→ 確認できたら手動ロールバック: bash $ROLLBACK"
+chains_left() {
+    local T C
+    for T in iptables ip6tables; do
+        command -v "$T" >/dev/null 2>&1 || continue
+        for C in IR_CONTAINMENT_IN IR_CONTAINMENT_OUT IR_CONTAINMENT_FWD; do
+            if $T -nL "$C" >/dev/null 2>&1; then echo "$T:$C"; fi
+        done
+    done
+}
+
 echo
+echo "デッドマンスイッチを設置します（${TIMEOUT}秒後に自動ロールバック）"
+setsid nohup bash -c 'sleep "$1" && bash "$2"' rehearsal-deadman "$TIMEOUT" "$ROLLBACK" \
+    >> "$LOG" 2>&1 < /dev/null &
+DEADMAN=$!
+sleep 1
+if ! kill -0 "$DEADMAN" 2>/dev/null; then
+    echo "★ デッドマンスイッチが起動していません。適用せずに中止します（ログ: $LOG）" >&2
+    exit 1
+fi
+echo "  PID $DEADMAN で待機中（ログ: $LOG）"
+echo "[$(date -Is)] デッドマン設置 pid=$DEADMAN timeout=${TIMEOUT}s" >> "$LOG"
+
+cancel_deadman() {
+    # setsid で新しいプロセスグループの先頭になっているので、グループごと止める
+    kill -- "-$DEADMAN" 2>/dev/null || kill "$DEADMAN" 2>/dev/null
+    echo "[$(date -Is)] デッドマン解除" >> "$LOG"
+}
+
+do_rollback() {
+    bash "$ROLLBACK"
+    local left; left="$(chains_left)"
+    if [ -n "$left" ]; then
+        echo "★ ロールバック後もチェーンが残っています: $left" >&2
+        echo "  デッドマンスイッチは解除しません。手で確認してください。" >&2
+        return 1
+    fi
+    echo "  [OK] 隔離チェーンが消えたことを確認しました"
+    return 0
+}
+
+echo
+echo "適用します: $APPLY"
+echo "[$(date -Is)] 適用開始 $APPLY" >> "$LOG"
+if ! bash "$APPLY"; then
+    echo "★ 適用スクリプトが失敗しました。すぐにロールバックします。" >&2
+    if do_rollback; then cancel_deadman; fi
+    exit 1
+fi
+echo "[$(date -Is)] 適用終了" >> "$LOG"
+
+ANSWER_LIMIT=$(( TIMEOUT - 30 ))
+echo
+echo "→ 別端末から接続できるか、Tailscale 等の維持経路が生きているかを確認してください。"
+echo "  確認できたら OK と入力（${ANSWER_LIMIT}秒以内）。入れない・分からない場合は NG。"
+echo "  この端末が切れた場合は、何もせず待てば ${TIMEOUT} 秒後に自動で戻ります。"
+ans=""
+read -r -t "$ANSWER_LIMIT" ans || true
+case "$ans" in
+    OK) echo "[$(date -Is)] 接続確認 OK" >> "$LOG" ;;
+    *)  echo "[$(date -Is)] 接続確認 OK 以外（'$ans'）" >> "$LOG"
+        echo "  接続を確認できなかったものとして記録します。" ;;
+esac
+
+echo
+echo "ロールバックします"
+if do_rollback; then
+    cancel_deadman
+    echo
+    echo "演習完了。結果を rehearsal.md の表に記録してください。"
+    echo "演習ログ: $LOG"
+    [ "$ans" = "OK" ] && exit 0
+    exit 1
+fi
 echo "演習ログ: $LOG"
+exit 1

@@ -56,7 +56,9 @@ docker run -it --rm --cap-add=NET_ADMIN --name ir-rehearsal ubuntu:24.04 bash
 
 # コンテナ内で
 apt-get update && apt-get install -y iptables iproute2 at
-bash rehearse_containment.sh
+bash rehearse_containment.sh            # 環境チェック（問題があれば exit 1）
+# 適用したいコマンドを apply.sh に書いてから
+bash rehearse_containment.sh --execute --apply apply.sh --timeout 300
 ```
 
 > [!NOTE]
@@ -96,16 +98,24 @@ bash rehearse_containment.sh
 ## 演習の流れ
 
 ```
-1. 環境チェック          rehearse_containment.sh（変更なし）
-2. デッドマンスイッチ設置  3分後に自動ロールバック
-3. 適用                  実際に隔離チェーンを入れる
-4. 検証                  別端末から入れるか / Tailscale は生きているか
-5. ロールバック          手動で戻す
+1. 環境チェック          rehearse_containment.sh（変更なし。問題があれば exit 1）
+2. デッドマンスイッチ設置  --timeout 秒後に自動ロールバック（端末から切り離して起動し、動いていることを確認）
+3. 適用                  --apply に渡したスクリプトを実行する
+4. 検証                  別端末から入れるか / Tailscale は生きているか（OK / NG を入力）
+5. ロールバック          スクリプトが自分で戻す
 6. 再検証                チェーンが完全に消えたか
-7. デッドマンスイッチ解除  atrm
+7. デッドマンスイッチ解除  6 が確認できたあとで、最後に解除する
 ```
 
-**4で入れなかった場合は、何もせずに待つ。** 3分後に自動で戻る。
+`--execute` は、2〜7 を1つのスクリプトの中で続けて行う。
+以前は「タイマーを掛けてから、別の手順を手で適用する」形だったため、
+準備に手間取るとタイマーが先に切れ、**安全網のない状態で隔離だけが入る**ことがあり得た
+（2026-12 の事後レビューで指摘）。いまはタイマーの設置と動作確認が済むまで適用しない。
+
+環境チェックで問題が出た場合と、隔離チェーン（`IR_CONTAINMENT_*`）が既にある場合は、
+`--execute` でも適用に進まない。演習のロールバックが、本物の隔離を解除してしまわないため。
+
+**4で入れなかった場合は、何もせずに待つ。** 指定した秒数で自動で戻る。
 これを確認するのが演習の目的のひとつ。
 
 ---

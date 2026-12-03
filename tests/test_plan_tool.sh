@@ -21,6 +21,17 @@ ID="$(bash "$PT" id plan.json)"
 
 expect_pass "valid plan verifies"        bash "$PT" verify plan.json --plan-id "$ID" --exec apply.sh --rollback rollback.sh
 expect_fail "wrong plan-id rejected"     bash "$PT" verify plan.json --plan-id deadbeef
+# --for-apply: 未承認・片方のスクリプト省略を拒否、承認済み＋両方一致なら通す
+expect_fail "for-apply rejects proposed"  bash "$PT" verify plan.json --plan-id "$ID" --exec apply.sh --rollback rollback.sh --for-apply
+jq '.lifecycle.status = "approved"' plan.json > appr.json
+expect_pass "for-apply accepts approved"  bash "$PT" verify appr.json --plan-id "$ID" --exec apply.sh --rollback rollback.sh --for-apply
+expect_fail "for-apply needs --exec"      bash "$PT" verify appr.json --plan-id "$ID" --rollback rollback.sh --for-apply
+expect_fail "for-apply needs --rollback"  bash "$PT" verify appr.json --plan-id "$ID" --exec apply.sh --for-apply
+expect_fail "for-apply needs both"        bash "$PT" verify appr.json --plan-id "$ID" --for-apply
+echo "tampered" > rb2.sh
+expect_fail "for-apply checks rollback hash" bash "$PT" verify appr.json --plan-id "$ID" --exec apply.sh --rollback rb2.sh --for-apply
+vout="$(bash "$PT" verify plan.json --plan-id "$ID" 2>/dev/null)"
+if [[ "$vout" == *'提案の検査'* ]]; then ok "proposal mode is labelled"; else ng "proposal mode is labelled"; fi
 
 jq '.plan.level=3' plan.json > mod.json
 expect_fail "tampered plan rejected"     bash "$PT" verify mod.json --plan-id "$ID"
