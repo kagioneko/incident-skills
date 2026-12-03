@@ -45,6 +45,11 @@ disable-model-invocation: true
 - AI エージェントのセッションログ（`~/.claude/projects/` 等）
 - `timeline_mac.txt` / `all_authorized_keys.txt` / `MANIFEST.sha256`
 
+> [!WARNING]
+> **証拠セットそのものが高機密。** 履歴・セッションログ・設定には認証情報が入り得る。
+> 削除前の確認でも、秘密の値をチャット・監査ログ・報告書に書き写さない
+> （監査ログにはパスと判断だけを書き、値は書かない）。
+
 > [!IMPORTANT]
 > 平文の認証情報が含まれているファイルでも、**分析前に消してはならない。**
 > 正しい順序は「保全 → 分析 → マスク版作成 → 生データ削除」。
@@ -74,8 +79,8 @@ disable-model-invocation: true
 
 ```
 DELETE-CONFIRM
-/root/ir/evidence/working-copy/discord_bot/.env
-/root/ir/evidence/working-copy/vps-spirit/youtube_token.json
+/root/ir/evidence/working-copy/chat-bot/.env
+/root/ir/evidence/working-copy/video-app/api_token.json
 ```
 
 > [!IMPORTANT]
@@ -205,8 +210,8 @@ done
 不要な行は削除してください。
 
 DELETE-CONFIRM
-/root/ir/evidence/working-copy/discord_bot/.env
-/root/ir/evidence/working-copy/vps-spirit/youtube_token.json
+/root/ir/evidence/working-copy/chat-bot/.env
+/root/ir/evidence/working-copy/video-app/api_token.json
 ```
 
 ### 3. スコープの確認
@@ -233,7 +238,7 @@ DELETE-CONFIRM
 ```markdown
 | 日時 | ファイル | サイズ | 承認元の発言 | 判定 |
 |---|---|---|---|---|
-| 2026-08-01 14:32 | working-copy/x/.env | 1.2KB | 「この5個消して」 | ユーザー明示指示 |
+| 2026-08-01 14:32 | working-copy/x/.env | 1.2KB | DELETE-CONFIRM（承認対象一覧 proposed_list.txt の1行目） | ツール検証済み |
 ```
 
 判定は以下の3区分。
@@ -253,7 +258,7 @@ DELETE-CONFIRM
 ## クリーンアップ結果
 
 ### 削除した対象
-- working-copy/discord_bot/.env（1.2KB / ローテーション済みのため）
+- working-copy/chat-bot/.env（1.2KB / ローテーション済みのため）
 - ... 計 N 件
 
 ### 残した対象（削除しなかったもの）

@@ -55,7 +55,8 @@
 
 > [!NOTE]
 > `authorized_keys` を `>` で上書きしても、**ホームディレクトリ外に置かれた
-> `authorized_keys` は消えない。** `find / -xdev -name 'authorized_keys*'` の結果を確認すること。
+> `authorized_keys` は消えない。** マウントごとの探索結果と、`AuthorizedKeysFile` に
+> 設定された名前（`Match` ごとの値を含む）の確認結果を見ること（`persistence_hunting.md`）。
 
 ---
 
@@ -110,14 +111,21 @@ SHOW GRANTS FOR 'user'@'host';
 - [ ] 旧鍵を破棄
 - [ ] 新しい鍵で再発行
 - [ ] 新環境に再配備
-- [ ] **certbot の管理設定も削除**
+- [ ] **ローカルの certbot 設定の後始末（失効とは別の作業）**
       ※ 残っていると、次の `certbot renew` が失効済み証明書を更新しようとする
+      ※ `certbot delete` は証明書・鍵・更新設定のファイルを消す**不可逆の操作**。
+        先に証拠として保全し、その証明書を参照しているサービスと置き換え先を確認し、
+        明示的な承認を得てから行う
+      ※ 侵害されたホストでは、certbot の設定や更新フック（`renewal-hooks/`）自体も信頼しない
 - [ ] 証明書透明性ログ（crt.sh）で、把握していない証明書がないか確認
 
 ```bash
+# 1) 失効は遅らせない（侵害ホストではなくクリーンな端末から行えるならそのほうがよい）
 certbot revoke --cert-path /etc/letsencrypt/live/example.com/cert.pem \
-               --reason keycompromise
-certbot delete --cert-name example.com
+               --reason keycompromise --no-delete-after-revoke
+
+# 2) ローカルの削除は、保全・参照先の確認・明示的な承認のあとで別に行う
+# certbot delete --cert-name example.com
 ```
 
 ```

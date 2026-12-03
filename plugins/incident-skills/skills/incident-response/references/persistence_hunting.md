@@ -21,7 +21,7 @@
 | 分類 | 対象 | 見つかるもの |
 |---|---|---|
 | 特権 | `/etc/passwd` の UID 0 | root以外のUID 0 アカウント |
-| SSH | `authorized_keys` 全探索（`-xdev`） | **ホーム外に置かれた鍵** |
+| SSH | `authorized_keys` の探索（マウントごと） | **ホーム外に置かれた鍵**（探索した範囲を記録） |
 | SSH | `sshd -T` の実効設定 | `AuthorizedKeysFile` の変更 |
 | 定期実行 | cron / at / systemd timers | 定期的な再感染 |
 | サービス | systemd units | 常駐バックドア |
@@ -41,7 +41,20 @@ echo "ssh-ed25519 AAAA..." >> /usr/.system/.ssh/authorized_keys
 ```
 
 `~/.ssh/` と `/home/*/` だけを収集する設計では、**この鍵は取得できない。**
-`find / -xdev -name 'authorized_keys*'` が必要。
+ファイル名での探索が必要。ただし `find / -xdev` は**別のファイルシステムへ降りない**ので、
+`/home` などが別マウントなら、そこは探索されない。マウントを列挙して個別に探す。
+
+```bash
+# ローカルのファイルシステムを列挙し、それぞれの中を -xdev で探す
+findmnt -rn -t ext2,ext3,ext4,xfs,btrfs,zfs -o TARGET | while IFS= read -r m; do
+    find "$m" -xdev -type f -name 'authorized_keys*' 2>/dev/null
+done | sort -u
+```
+
+さらに `AuthorizedKeysFile` は任意の名前を指定でき、`Match` ブロックでユーザーごとに変えられる。
+`sshd -T` は既定の条件での実効値しか見せないので、`Match` の条件ごとに
+`sshd -T -C user=<名前>,host=<host>,addr=<addr>` で確認し、設定された名前のファイルも探す。
+探索できなかった範囲（ネットワークマウント・権限不足など）は記録する。
 
 `-o`（UID重複の許可）が付いた `usermod` は、正当な用途がほぼない。
 **`/etc/passwd` に root 以外の UID 0 があれば、それだけで所見になる。**
@@ -83,9 +96,14 @@ getent group sudo wheel adm docker > "$OUT/privileged_groups.txt"
 ### コンテナ
 
 ```bash
+# inspect 全文には環境変数（API キー等）が入る。通常は必要な項目だけを取る
 for cid in $(docker ps -aq); do
-    docker inspect "$cid" > "$OUT/docker/inspect_${cid}.json"
+    docker inspect --format '{{json .HostConfig}}' "$cid" > "$OUT/docker/hostconfig_${cid}.json"
+    docker inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Image}}' \
+        "$cid" > "$OUT/docker/cmd_${cid}.txt"
 done
+# 全文（Env の値を含む）が必要なら、秘密を含む原証拠として扱い、
+# クリーンな保管先へ直接送る・アクセス制限・暗号化をしたうえで取る
 cp /etc/docker/daemon.json "$OUT/docker/" 2>/dev/null
 ```
 
@@ -99,7 +117,7 @@ inspect の結果から、以下をチェックする。
 | `HostConfig.Binds` | `/:/host` 等 | **ホストルートのマウント＝実質root** |
 | `HostConfig.Binds` | `/var/run/docker.sock` | **Docker API 経由で権限昇格できる** |
 | `HostConfig.CapAdd` | `SYS_ADMIN` 等 | 危険なケーパビリティ |
-| `HostConfig.RestartPolicy` | `always` | 削除しても再起動で復活する |
+| `HostConfig.RestartPolicy` | `always` | 停止・終了した既存コンテナが再起動する（削除されたコンテナが復活するわけではない。削除後に作り直される場合は compose・systemd・cron など別の管理の仕組みを調べる） |
 | `Config.Entrypoint` / `Cmd` | 見覚えのない値 | ペイロード |
 
 ### カーネル・高度な永続化（別枠：高度調査）
@@ -172,7 +190,7 @@ done > "$OUT/kernel/unsigned_modules.txt"
 ## 永続化・バックドア探索の結果
 
 ### 確認した範囲
-- [Tier 1] 特権アカウント、authorized_keys 全探索、sshd 実効設定、
+- [Tier 1] 特権アカウント、authorized_keys の探索（マウントごと）、sshd 実効設定、
   cron/at/systemd、SUID/SGID、ld.so.preload、シェル初期化、
   パッケージ整合性、MACタイムライン、AIセッションログ
 - [Tier 2] PAM / NSS / profile.d / sshd Match ブロック / コンテナ設定
@@ -191,7 +209,7 @@ done > "$OUT/kernel/unsigned_modules.txt"
 |---|---|---|---|
 | 1 | UID 0 のアカウント `system` が存在 | /etc/passwd | 確定 |
 | 2 | /usr/.system/.ssh/authorized_keys に未知の公開鍵 | all_authorized_keys.txt | 確定 |
-| 3 | 上記は外部からの侵入によるもの | 鍵の出所が説明できない / 対応する ssh-keygen が履歴にない | 強く示唆 |
+| 3 | 上記の作成者・作成経路 | 鍵の出所を説明できる記録が見つからない（それだけでは外部侵入とも内部の作業とも決められない） | 判定不能（追加証拠が必要） |
 ```
 
 **確度は「確定 / 強く示唆 / 可能性 / 判定不能」の4段階で付ける。**

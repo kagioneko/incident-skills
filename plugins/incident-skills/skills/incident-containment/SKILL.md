@@ -232,6 +232,8 @@ contain.sh \
 ### 実行前チェック（すべて必須）
 
 - [ ] Phase 1（揮発性データの取得）が完了している
+      （例外: 暗号化・破壊・持ち出しが進行中で、待つほど被害が広がる場合は、
+      最小限の揮発性情報だけ取って即時隔離してよい。取れなかった証拠と判断理由を記録する）
 - [ ] **ロールバック手順が生成され、別端末に保存されている**
 - [ ] **管理経路が隔離後も残ることを検証済み**（下記）
 - [ ] 維持する経路（`--preserve-cidr`）がユーザーによって指定されている
@@ -324,9 +326,12 @@ contain.sh \
 - **Level 4 はクリーン端末から。** 侵害環境で新しい認証情報を扱わない
 
 > [!WARNING]
-> **ファイアウォールの変更は、確立済みのTCP接続を切らない。**
-> AWS のセキュリティグループも、追跡中の接続は終了せず、新規通信のみが遮断される。
-> Level 2 を実施しても、既存セッションは Level 3 を行うまで残る。
+> **ファイアウォールを変えても、確立済みの接続が切れるとは限らない。**
+> 追跡済みの接続を通す構成では残り得る。本スキルの例のように `ESTABLISHED,RELATED` を
+> 先頭で許可する場合や、AWS のセキュリティグループで追跡中の接続がそうなる。
+> 逆に、追跡されていない接続や、製品・事業者によっては、ルール変更で即座に切れることもある
+> （AWS でも追跡されていない接続は変更の影響をすぐ受ける）。自分の接続が切れる可能性も含めて考える。
+> Level 2 を実施しても既存セッションが残る前提で、Level 3 まで考える。
 > **「遮断した＝追い出した」ではない。**
 
 ---
@@ -345,9 +350,9 @@ contain.sh \
 ```bash
 IR_TRUSTED_CIDRS="203.0.113.0/24,198.51.100.5/32"   # 管理接続を許可するCIDR
 IR_TRUSTED_TAILSCALE_NODES="100.64.12.34/32"         # 確認済みの管理ノードのみ
-IR_TRUSTED_INTERFACE="tailscale0"                    # またはインターフェース指定
+IR_TRUSTED_INTERFACE="tailscale0"                    # ノード指定と組み合わせる（単独で全許可しない）
 IR_BREAK_GLASS_IPS="192.0.2.10/32"                   # 緊急時の最終手段
-IR_ALLOWED_ADMIN_USERS="nekosan,deploy"              # 正規の管理ユーザー
+IR_ALLOWED_ADMIN_USERS="admin1,deploy"              # 正規の管理ユーザー
 ```
 
 > [!CAUTION]
@@ -356,8 +361,10 @@ IR_ALLOWED_ADMIN_USERS="nekosan,deploy"              # 正規の管理ユーザ�
 > **あなたの管理端末を指すものではない。**
 > 同じ帯域を使う他のノードや、tailnet に参加した攻撃者のデバイスも含まれ得る。
 >
-> 許可するのは、**確認済みノードの `/32`** か、`tailscale0` インターフェース経由という
-> 条件のいずれか。範囲ではなく個体で指定する。
+> 許可するのは、**確認済みノードの `/32`（IPv6 は `/128`）を、`tailscale0` インターフェースと
+> 必要なポートに組み合わせた条件**。範囲ではなく個体で指定する。
+> `tailscale0` からの通信を丸ごと許可すると、tailnet 内の他のノード
+> （攻撃者の端末が参加していればそれも）を通してしまい、ノード指定の意味がなくなる。
 
 **「ユーザー以外を蹴る」ではなく「許可リストにない管理接続を封じ込め候補にする」。**
 
@@ -415,7 +422,7 @@ echo "${SSH_CONNECTION##* }"      # 現在の接続が使っているサーバ�
 
 ┌─ 候補1 ─────────────────────────────────
 │ 203.0.113.10/32   現在のSSH接続元
-│   ユーザー      : nekosan
+│   ユーザー      : admin1
 │   鍵FP          : SHA256:xY3k...（auth.log から確認済み）
 │                   ※取得できない場合は「判定不能」と表示されます
 │   接続開始      : 2026-08-01 05:02:11
@@ -427,8 +434,8 @@ echo "${SSH_CONNECTION##* }"      # 現在の接続が使っているサーバ�
 ┌─ 候補2 ─────────────────────────────────
 │ 100.64.12.34/32   Tailscale インターフェース
 │   状態          : tailscale0 up
-│   経路          : オーバーレイ（公開IPを閉じても残る）
-│   ✅ 推奨：これを維持すれば、公開側を全遮断しても入れます
+│   経路          : オーバーレイ（公開IPを閉じても残り得る）
+│   ⚠ tailnet の端末一覧・ACL・管理アカウントに不審な変更がないかは別に確認が必要
 └──────────────────────────────────────
 
 ┌─ 候補3 ─────────────────────────────────
@@ -451,8 +458,10 @@ echo "${SSH_CONNECTION##* }"      # 現在の接続が使っているサーバ�
   → 動的IPなら、単一IPではなくVPN経由の維持を推奨します
 ```
 
-**候補2（オーバーレイ経路）があれば、それを維持するのが最も安全。**
-公開IPを全部閉じても入れるうえ、攻撃者の経路とは独立している。
+**候補2（オーバーレイ経路）は、公開IPを閉じても残り得るので有力な候補。**
+ただし「経路がある」ことと「信頼できる」ことは別。攻撃者が tailnet に端末を参加させている、
+管理アカウントや ACL を変えている、といった可能性を確認してから選ぶ。
+また維持できるかは、既存のファイアウォール・NAT・中継の状況にも左右される（後述）。
 
 ### 鍵フィンガープリントは常に取得できるわけではない
 
@@ -469,7 +478,7 @@ echo "${SSH_CONNECTION##* }"      # 現在の接続が使っているサーバ�
 grep -E 'Accepted (publickey|password)' /var/log/auth.log | tail -50
 
 # 記録がある場合の例:
-#   Accepted publickey for nekosan from 203.0.113.10 port 51234 ssh2:
+#   Accepted publickey for admin1 from 203.0.113.10 port 51234 ssh2:
 #     ED25519 SHA256:xY3k...
 
 # バージョン、現在のログレベル、ログ出力先も記録
@@ -510,6 +519,11 @@ sshd -T | grep -i loglevel
 
 > [!CAUTION]
 > **1〜4 を飛ばして 6 へ行かない。**
+>
+> 例外: 暗号化・破壊・持ち出しが進行中で、待つほど被害が広がる場合。
+> そのときは揮発性情報を最小限（接続一覧・プロセス一覧）だけ取って、すぐ隔離してよい。
+> 取れなかった証拠と、そう判断した理由を記録する。ディスク上のログも、
+> 消去やローテーションで失われ得るので「後で取れる」とは限らない。
 > 遮断した瞬間に、接続元・PID・対応関係が消える。
 > 取得コストは数秒。失うと二度と取れない。
 
@@ -704,16 +718,35 @@ fi
 
 ```bash
 # ロールバックスクリプトを先に用意しておく
-setsid nohup bash -c 'sleep 600; bash /root/ir_backup/rollback.sh' >/dev/null 2>&1 &
-echo "10分後に自動ロールバックします"
-echo "  接続を確認できたら: pkill -f 'sleep 600'"
-echo "  入れなくなったら:   何もせず10分待つ"
+RB=/root/ir_backup/rollback.sh
+[ -f "$RB" ] && [ -r "$RB" ] || { echo "FATAL: $RB がありません。適用しない" >&2; exit 1; }
+
+# 専用の名前で登録し、その名前で確認・取消する。
+# pkill -f 'sleep 600' のような文字列一致は、無関係なプロセスまで止め得るので使わない。
+DEADMAN_UNIT="ir-rollback-$(date +%Y%m%d%H%M%S)"
+systemd-run --unit="$DEADMAN_UNIT" --on-active=600 --timer-property=AccuracySec=1s \
+    /bin/bash "$RB" \
+  || { echo "FATAL: デッドマンスイッチを登録できません。適用しない" >&2; exit 1; }
+systemctl is-active --quiet "$DEADMAN_UNIT.timer" \
+  || { echo "FATAL: タイマーが動いていません。適用しない" >&2; exit 1; }
+echo "10分後に自動ロールバックします（unit: $DEADMAN_UNIT）"
+echo "  実行ログ:   journalctl -u $DEADMAN_UNIT.service"
+echo "  入れなくなったら: 何もせず10分待つ"
+echo "  取消は、§4 の検証（管理接続だけでなく隔離が効いていること）が済んでから:"
+echo "    systemctl stop $DEADMAN_UNIT.timer"
 ```
 
-**`setsid nohup` は必須。** 締め出しで親シェルが死んでも、
+systemd が無い環境では `at`（`echo "bash $RB" | at now + 10 minutes` → `atq` で確認 → `atrm <番号>` で取消）を使う。
+どちらも、ジョブを**名前や番号で**確認・取消できることが要点。
+
+> [!WARNING]
+> **自動ロールバックが発火すると、隔離は解除される。** 攻撃者の経路も再開し得る。
+> 戻ったら、それを前提に次の手を考える（管理プレーン側での隔離など）。
+
+**ログインセッションから独立した仕組みで登録することは必須。** 締め出しで親シェルが死んでも、
 ロールバックだけは生き残る必要がある。
 
-実測では、これが**唯一の復旧手段**だった。2回のテストで2回とも自動発火し、
+実測では（当時は `setsid nohup` 版）、これが**唯一の復旧手段**だった。2回のテストで2回とも自動発火し、
 残骸チェーン0で完全復旧している。
 
 ##### 変数の確定
@@ -724,9 +757,16 @@ ADMIN_V4=""          # 例: 203.0.113.10/32   ※SSH_CONNECTION から取得し�
 ADMIN_V6=""          # 例: 2001:db8::1/128
 SSH_PORT=""          # 例: 22   ※固定で 22 と書かない。実際の待受ポート
 
-TS_NODE_V4=""        # 確認済み Tailscale ノード /32
+TS_NODE_V4=""        # 確認済み Tailscale ノード /32（管理に使う端末）
 TS_NODE_V6=""        # 確認済み Tailscale ノード /128
 TS_IF="tailscale0"
+TS_PORT="41641"      # このホストの tailscaled の待受 UDP ポート（--port 等で変えていれば合わせる）
+
+# 送信を許す宛先。空なら宛先無制限になる（その場合は残存リスクとして Plan に書き、承認を受ける）
+DNS_V4=""            # 例: /etc/resolv.conf の nameserver（systemd-resolved なら resolvectl で実際の上流）
+DNS_V6=""
+NTP_V4=""            # 例: chrony / timesyncd に設定したサーバー
+NTP_V6=""
 
 # 未確定のまま進まない
 [ -n "$ADMIN_V4$ADMIN_V6" ] || { echo "FATAL: 管理接続元が未設定" >&2; exit 1; }
@@ -757,34 +797,34 @@ iptables -A IR_CONTAINMENT_IN -i lo -j RETURN
 # 管理SSHのみ（ポートは実際の待受値）
 [ -n "$ADMIN_V4" ] && iptables -A IR_CONTAINMENT_IN \
     -s "$ADMIN_V4" -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW -j RETURN
-# Tailscale
-[ -n "$TS_NODE_V4" ] && iptables -A IR_CONTAINMENT_IN -s "$TS_NODE_V4" -j RETURN
-iptables -A IR_CONTAINMENT_IN -i "$TS_IF" -j RETURN
-# Tailscale の直接接続を受けるためのUDP（送信元ポートではなく待受ポート）
-iptables -A IR_CONTAINMENT_IN -p udp --dport 41641 -j RETURN
+# Tailscale: 確認済みノードからの SSH だけ（インターフェース・ノード・ポートを組み合わせる）
+[ -n "$TS_NODE_V4" ] && iptables -A IR_CONTAINMENT_IN \
+    -i "$TS_IF" -s "$TS_NODE_V4" -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW -j RETURN
+# Tailscale の直接接続を受けるための UDP（このホストの待受ポート）
+iptables -A IR_CONTAINMENT_IN -p udp --dport "$TS_PORT" -j RETURN
 iptables -A IR_CONTAINMENT_IN -j DROP
 
 # ===== 送信 (OUTPUT) =====
 iptables -N IR_CONTAINMENT_OUT
 iptables -A IR_CONTAINMENT_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A IR_CONTAINMENT_OUT -o lo -j RETURN
-iptables -A IR_CONTAINMENT_OUT -o "$TS_IF" -j RETURN
-[ -n "$TS_NODE_V4" ] && iptables -A IR_CONTAINMENT_OUT -d "$TS_NODE_V4" -j RETURN
-# Tailscale の維持に必要な送信（これがないと切断後に再接続できない）
-iptables -A IR_CONTAINMENT_OUT -p udp --dport 41641 -j RETURN   # 直接接続
-iptables -A IR_CONTAINMENT_OUT -p tcp --dport 443   -j RETURN   # DERP / コーディネーション
-iptables -A IR_CONTAINMENT_OUT -p udp --dport 3478  -j RETURN   # STUN
-# 基盤サービス
-iptables -A IR_CONTAINMENT_OUT -p udp --dport 53  -j RETURN     # DNS
-iptables -A IR_CONTAINMENT_OUT -p tcp --dport 53  -j RETURN
-iptables -A IR_CONTAINMENT_OUT -p udp --dport 123 -j RETURN     # NTP
+[ -n "$TS_NODE_V4" ] && iptables -A IR_CONTAINMENT_OUT -o "$TS_IF" -d "$TS_NODE_V4" -j RETURN
+# Tailscale の維持に使う送信。相手側のポートは 41641 とは限らないので、
+# 直接接続は「自分の待受ポートから出る UDP」で表す（宛先は無制限＝残存リスク）
+iptables -A IR_CONTAINMENT_OUT -p udp --sport "$TS_PORT" -j RETURN   # 直接接続
+iptables -A IR_CONTAINMENT_OUT -p tcp --dport 443   -j RETURN        # DERP / コーディネーション
+iptables -A IR_CONTAINMENT_OUT -p udp --dport 3478  -j RETURN        # STUN
+# 基盤サービス（宛先を指定できるなら指定する）
+iptables -A IR_CONTAINMENT_OUT -p udp --dport 53  ${DNS_V4:+-d "$DNS_V4"} -j RETURN   # DNS
+iptables -A IR_CONTAINMENT_OUT -p tcp --dport 53  ${DNS_V4:+-d "$DNS_V4"} -j RETURN
+iptables -A IR_CONTAINMENT_OUT -p udp --dport 123 ${NTP_V4:+-d "$NTP_V4"} -j RETURN   # NTP
 iptables -A IR_CONTAINMENT_OUT -j DROP
 
 # ===== 転送 (FORWARD) — Docker / コンテナはここを通る =====
 iptables -N IR_CONTAINMENT_FWD
 iptables -A IR_CONTAINMENT_FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-iptables -A IR_CONTAINMENT_FWD -i "$TS_IF" -j RETURN
-iptables -A IR_CONTAINMENT_FWD -o "$TS_IF" -j RETURN
+# tailscale0 の転送は既定では許可しない。サブネットルーター / exit node として
+# 使っている場合だけ、必要な宛先とポートに限って足す（インターフェース全体を許可しない）
 iptables -A IR_CONTAINMENT_FWD -j DROP
 
 # ===== 有効化（先頭へ挿入）=====
@@ -822,30 +862,27 @@ ip6tables -A IR_CONTAINMENT_IN -i lo -j RETURN
 ip6tables -A IR_CONTAINMENT_IN -p ipv6-icmp -j RETURN
 [ -n "$ADMIN_V6" ] && ip6tables -A IR_CONTAINMENT_IN \
     -s "$ADMIN_V6" -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW -j RETURN
-[ -n "$TS_NODE_V6" ] && ip6tables -A IR_CONTAINMENT_IN -s "$TS_NODE_V6" -j RETURN
-ip6tables -A IR_CONTAINMENT_IN -i "$TS_IF" -j RETURN
-ip6tables -A IR_CONTAINMENT_IN -p udp --dport 41641 -j RETURN
+[ -n "$TS_NODE_V6" ] && ip6tables -A IR_CONTAINMENT_IN \
+    -i "$TS_IF" -s "$TS_NODE_V6" -p tcp --dport "$SSH_PORT" -m conntrack --ctstate NEW -j RETURN
+ip6tables -A IR_CONTAINMENT_IN -p udp --dport "$TS_PORT" -j RETURN
 ip6tables -A IR_CONTAINMENT_IN -j DROP
 
 ip6tables -N IR_CONTAINMENT_OUT
 ip6tables -A IR_CONTAINMENT_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -o lo -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -p ipv6-icmp -j RETURN
-ip6tables -A IR_CONTAINMENT_OUT -o "$TS_IF" -j RETURN
-[ -n "$TS_NODE_V6" ] && ip6tables -A IR_CONTAINMENT_OUT -d "$TS_NODE_V6" -j RETURN
-ip6tables -A IR_CONTAINMENT_OUT -p udp --dport 41641 -j RETURN
+[ -n "$TS_NODE_V6" ] && ip6tables -A IR_CONTAINMENT_OUT -o "$TS_IF" -d "$TS_NODE_V6" -j RETURN
+ip6tables -A IR_CONTAINMENT_OUT -p udp --sport "$TS_PORT" -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -p tcp --dport 443   -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -p udp --dport 3478  -j RETURN
-ip6tables -A IR_CONTAINMENT_OUT -p udp --dport 53  -j RETURN
-ip6tables -A IR_CONTAINMENT_OUT -p tcp --dport 53  -j RETURN
-ip6tables -A IR_CONTAINMENT_OUT -p udp --dport 123 -j RETURN
+ip6tables -A IR_CONTAINMENT_OUT -p udp --dport 53  ${DNS_V6:+-d "$DNS_V6"} -j RETURN
+ip6tables -A IR_CONTAINMENT_OUT -p tcp --dport 53  ${DNS_V6:+-d "$DNS_V6"} -j RETURN
+ip6tables -A IR_CONTAINMENT_OUT -p udp --dport 123 ${NTP_V6:+-d "$NTP_V6"} -j RETURN
 ip6tables -A IR_CONTAINMENT_OUT -j DROP
 
 ip6tables -N IR_CONTAINMENT_FWD
 ip6tables -A IR_CONTAINMENT_FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 ip6tables -A IR_CONTAINMENT_FWD -p ipv6-icmp -j RETURN
-ip6tables -A IR_CONTAINMENT_FWD -i "$TS_IF" -j RETURN
-ip6tables -A IR_CONTAINMENT_FWD -o "$TS_IF" -j RETURN
 ip6tables -A IR_CONTAINMENT_FWD -j DROP
 
 ip6tables -I INPUT   1 -j IR_CONTAINMENT_IN
@@ -854,12 +891,31 @@ ip6tables -I FORWARD 1 -j IR_CONTAINMENT_FWD
 ```
 
 > [!IMPORTANT]
-> **`443/tcp` の送信を開けると、C2 通信も 443 を使える。**
-> これは「Tailscale 経路の維持」と「C2 遮断」のトレードオフ。
-> DERP サーバーの IP に絞れるなら絞る。絞れないなら、
-> **このトレードオフをユーザーに明示したうえで選んでもらう。黙って開けない。**
+> ### 残る送信経路は 443 だけではない
 >
-> 管理プレーン側で隔離できるなら、この妥協は不要。
+> 例外として開けた送信は、正規サービス専用にはならない。どれも不正な通信に使われ得る。
+>
+> | 例外 | 用途 | 残るリスク | 絞り方 |
+> |---|---|---|---|
+> | `443/tcp`（宛先無制限） | Tailscale DERP・制御 | C2・持ち出しが 443 で通る | DERP / 制御サーバーの宛先に絞れるなら絞る |
+> | `53/udp,tcp` | DNS | DNS トンネル・別の DNS サーバー経由の通信 | `DNS_V4` / `DNS_V6` で使うリゾルバだけに |
+> | `123/udp` | NTP | NTP に見せかけた通信 | `NTP_V4` / `NTP_V6` で設定済みサーバーだけに |
+> | `3478/udp`・待受ポートからの UDP | STUN・直接接続 | 宛先無制限の UDP | 宛先を絞れないことを明示 |
+>
+> **Plan と報告に、全例外の宛先・用途・残るリスクを列挙する。**
+> 宛先を絞れない例外は、その範囲ごと承認の対象にする。**黙って開けない。**
+>
+> 管理プレーン側で隔離し、ホスト上にこうした例外を持たないなら、この妥協は不要。
+> 管理プレーン側でも同じ例外を開けるなら、同じリスクが残る。
+
+> [!WARNING]
+> ### `RETURN` は「許可」ではない
+>
+> 上の例外はどれも `-j RETURN` で、隔離チェーンを抜けて **元のチェーン（INPUT 等）の続きへ戻す**だけ。
+> 後ろにある既存のルールで落とされれば、例外を書いても通らない。
+> 適用前に `iptables-save` / `ip6tables-save` で既存ルールとの組み合わせを確認し、
+> 直接接続・中継（DERP）接続・切断後の新規接続まで演習で確かめる。
+> **「これで必ず入れる」とは保証できない。**
 
 #### 4. 実行直後に検証
 
@@ -872,8 +928,14 @@ ssh -o ConnectTimeout=10 "$ADMIN_HOST" 'echo OK'
 tailscale status
 tailscale ping "$PEER_NODE"
 
-# チェーンが効いているか
-sudo iptables -L IR_CONTAINMENT -n -v --line-numbers
+# チェーンが入っていて、各フックから呼ばれているか（IPv4 / IPv6 の両方）
+for T in iptables ip6tables; do
+    for PAIR in INPUT:IR_CONTAINMENT_IN OUTPUT:IR_CONTAINMENT_OUT FORWARD:IR_CONTAINMENT_FWD; do
+        sudo "$T" -C "${PAIR%%:*}" -j "${PAIR##*:}" && echo "OK  $T ${PAIR%%:*} -> ${PAIR##*:}"
+        sudo "$T" -L "${PAIR##*:}" -n -v --line-numbers
+    done
+done
+# 実際の通信でも確かめる（例: 許可していない宛先へ出られないこと、許可した経路だけ通ること）
 ```
 
 **入れなくなったら、コンソールから rollback スクリプトを実行する。**
@@ -887,7 +949,7 @@ sudo iptables -L IR_CONTAINMENT -n -v --line-numbers
 ・パッケージ更新ができなくなります
 ・許可リスト以外からのSSHが不可になります
   → 誤りがあると、あなたも入れなくなります
-・443 を開けているため、C2通信が443を使う場合は遮断できません
+・443 / DNS / NTP / STUN 等の例外を開けているため、それらを使う不正通信は残り得ます
 ```
 
 **outbound の遮断は最重要だが、全遮断ではない。** 侵害時に怖いのは出ていくこと。
@@ -932,7 +994,9 @@ tty
 - **停止したサービスのDNS Aレコード**（ダングリングDNS）
 - **`known_hosts` に載っていた接続先ホスト**
 - **コマンドラインに直書きしたトークン**（`git clone https://user:token@...` は履歴に残る）
-- **OAuth トークン**（各サービスの「すべてのセッションからログアウト」）
+- **OAuth トークン**: 「すべてのセッションからログアウト」・アプリ連携の解除・アクセストークン／
+  リフレッシュトークンの失効は別の操作。サービスごとにどれが必要かを確かめて全部行う。
+  失効が反映されるまでの遅れや、有効期限まで使えるトークンが残ることも記録する
 
 ---
 

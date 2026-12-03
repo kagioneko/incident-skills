@@ -6,6 +6,8 @@ P="plugins/incident-skills/skills/incident-containment/scripts/plan_tool.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 cp plugins/incident-skills/skills/incident-containment/templates/plan.example.json "$TMP/plan.json"
 cd "$TMP" || exit 1
+# 例の expires_at は過去の日付（古い計画の再利用を防ぐため）。テストでは1時間後に置き換える
+jq --arg e "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)" '.plan.expires_at = $e' plan.json > plan.tmp && mv plan.tmp plan.json
 echo "iptables -A IR_CONTAINMENT_IN -j DROP" > apply.sh
 echo "iptables -X IR_CONTAINMENT_IN"        > rollback.sh
 
@@ -46,7 +48,7 @@ expect_fail "expired plan rejected"      bash "$PT" verify exp.json --plan-id "$
 jq '.lifecycle.status="executed"' plan.json > ex.json
 expect_fail "executed plan rejected"     bash "$PT" verify ex.json --plan-id "$ID"
 
-jq '.plan.preserve_cidrs_v4=[]|.plan.preserve_interfaces=[]' plan.json > np.json
+jq '.plan.preserve_cidrs_v4=[]|.plan.preserve_cidrs_v6=[]|.plan.preserve_interfaces=[]' plan.json > np.json
 expect_fail "no preserved route rejected" bash "$PT" verify np.json --plan-id "$(bash "$PT" id np.json)"
 
 # 有効期限が UNIX 時刻 0（1970-01-01）でも期限切れとして拒否すること
@@ -270,6 +272,17 @@ if [ "$(bash "$PT" rules good.json | grep -c "^'ip")" = "2" ]; then ok "valid IP
 # コメント中の改行は # 行の中に収まること
 printf '{"plan":{"rules":[{"chain":"C","action":"DROP","comment":"ok\\nreboot"}]}}' > cm.json
 if [ "$(bash "$PT" rules cm.json | grep -vc '^#\|^'"'"'ip')" = "0" ]; then ok "comment newline neutralized"; else ng "comment newline escaped the comment line"; fi
+
+# source_port: 整数・tcp/udp 必須・--sport を生成
+jq '.plan.rules = [{"family":"ipv4","hook":"OUTPUT","chain":"IR_CONTAINMENT_OUT","protocol":"udp","source_port":41641,"action":"RETURN"}]' plan.json > sp.json
+if bash "$PT" rules sp.json 2>/dev/null | grep -q "'--sport' '41641'"; then ok "source_port generates --sport"; else ng "source_port generates --sport"; fi
+jq '.plan.rules = [{"family":"ipv4","hook":"OUTPUT","chain":"IR_CONTAINMENT_OUT","source_port":41641,"action":"RETURN"}]' plan.json > sp2.json
+expect_fail "source_port needs tcp/udp"   bash "$PT" rules sp2.json
+jq '.plan.rules = [{"family":"ipv4","hook":"OUTPUT","chain":"IR_CONTAINMENT_OUT","protocol":"udp","source_port":"41641","action":"RETURN"}]' plan.json > sp3.json
+expect_fail "source_port must be integer" bash "$PT" rules sp3.json
+jq '.plan.rules = [{"family":"ipv4","hook":"OUTPUT","chain":"IR_CONTAINMENT_OUT","protocol":"udp","source_port":70000,"action":"RETURN"}]' plan.json > sp4.json
+expect_fail "source_port range"           bash "$PT" rules sp4.json
+expect_pass "example plan rules generate" bash "$PT" rules plan.json
 
 echo "  --- plan_tool: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

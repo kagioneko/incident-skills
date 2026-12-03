@@ -127,13 +127,19 @@ INPUT="$(cat)"
 EVIDENCE_ORIGINAL="${IR_EVIDENCE_ORIGINAL:-$HOME/ir/evidence/original}"
 AUDIT_LOG="${IR_AUDIT_LOG:-$HOME/ir/evidence/audit/tool_calls.log}"
 
+# 監査ログには入力全文を書かない（コマンドに含まれた秘密を再保存しないため）。
+# 時刻・ツール名・入力のハッシュ・判定だけを、本人だけが読める権限で残す。
+umask 077
 mkdir -p "$(dirname "$AUDIT_LOG")"
-printf '%s %s\n' "$(date -Is)" "$INPUT" >> "$AUDIT_LOG"
+TOOL="$(printf '%s' "$INPUT" | jq -r '.tool_name // .tool // "unknown"' 2>/dev/null || echo unknown)"
+INPUT_SHA="$(printf '%s' "$INPUT" | sha256sum | cut -c1-64)"
+audit() { printf '%s\ttool=%s\tinput_sha256=%s\tdecision=%s\n' "$(date -Is)" "$TOOL" "$INPUT_SHA" "$1" >> "$AUDIT_LOG"; }
 
 # 原証拠ディレクトリへの言及を含む操作を遮断
 if printf '%s' "$INPUT" | grep -qF "$EVIDENCE_ORIGINAL"; then
     echo "BLOCKED: 原証拠ディレクトリへの操作は禁止されています: $EVIDENCE_ORIGINAL" >&2
     echo "分析は working-copy/ で行ってください。" >&2
+    audit blocked-original
     exit 2
 fi
 
@@ -142,11 +148,19 @@ if printf '%s' "$INPUT" \
     | grep -qE '\b(rm|rmdir|shred|truncate|chattr|mkfs|dd)\b|--delete\b|-delete\b'; then
     echo "BLOCKED: 分析フェーズでの破壊的操作は禁止されています。" >&2
     echo "削除が必要な場合は incident-cleanup スキルを明示的に呼び出してください。" >&2
+    audit blocked-destructive
     exit 2
 fi
 
+audit allowed
 exit 0
 ```
+
+> [!NOTE]
+> 監査ログ（`tool_calls.log`）は**入力の全文を記録しない。** コマンドに API キー等が
+> 含まれていた場合、それを別の場所へ複製することになるため。全文の記録が必要なら、
+> 秘密を含む証拠として扱い、アクセス制限・暗号化した保管先に限る。
+> 監査ログを GitHub・公開レポート・外部の AI へ加工せずに渡さない。
 
 ```bash
 chmod +x ~/ir/hooks/guard_evidence.sh

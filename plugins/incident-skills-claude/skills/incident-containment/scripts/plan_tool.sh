@@ -344,7 +344,7 @@ cmd_rules() {
       (if ($r | type) != "object" then fail($i; "ルールはオブジェクトでなければなりません") else . end) |
       # 知らない項目は黙って無視しない（例: destination_ports の誤記でポート制限が消える）
       (($r | keys) - ["family", "hook", "chain", "interface_in", "interface_out", "protocol", "source",
-                      "destination", "destination_port", "conntrack_states", "action", "comment"]) as $unknown |
+                      "destination", "destination_port", "source_port", "conntrack_states", "action", "comment"]) as $unknown |
       (if ($unknown | length) > 0 then fail($i; "未対応の項目があります: \($unknown | join(", "))") else . end) |
       (if $r.family == null or $r.family == "ipv4" then "ipv4"
        elif $r.family == "ipv6" then "ipv6"
@@ -379,6 +379,14 @@ cmd_rules() {
        else fail($i; "destination_port は 1〜65535 の整数です") end) as $port |
       (if $port != null and ($proto != "tcp" and $proto != "udp")
        then fail($i; "destination_port には protocol tcp / udp が必要です") else . end) |
+      (if $r.source_port == null then null
+       elif ($r.source_port | type) == "number"
+            and ($r.source_port | floor) == $r.source_port
+            and $r.source_port >= 1 and $r.source_port <= 65535
+         then ($r.source_port | floor | tostring)
+       else fail($i; "source_port は 1〜65535 の整数です") end) as $sport |
+      (if $sport != null and ($proto != "tcp" and $proto != "udp")
+       then fail($i; "source_port には protocol tcp / udp が必要です") else . end) |
       (if $r.conntrack_states == null then []
        elif ($r.conntrack_states | type) == "array"
             and all($r.conntrack_states[]; type == "string" and full("NEW|ESTABLISHED|RELATED|INVALID|UNTRACKED"))
@@ -397,6 +405,7 @@ cmd_rules() {
         + (if $proto then ["-p", $proto] else [] end)
         + (if $src   then ["-s", $src]   else [] end)
         + (if $dst and $dst != "0.0.0.0/0" and $dst != "::/0" then ["-d", $dst] else [] end)
+        + (if $sport then ["--sport", $sport] else [] end)
         + (if $port  then ["--dport", $port] else [] end)
         + (if ($states | length) > 0 then ["-m", "conntrack", "--ctstate", ($states | join(","))] else [] end)
         + ["-j", $action]

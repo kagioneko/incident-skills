@@ -193,8 +193,8 @@ Antigravity 1.1.5では自動起動禁止メタデータの強制動作までは
 7. SSH 認証ログに公開鍵フィンガープリントが記録されることを実機で確認する
    ※ OpenSSH 6.3 以降は通常 `LogLevel INFO` でも成功した公開鍵認証の FP を記録する。
       重要なのはログレベルの決め打ちではなく、ログの永続化と実際の出力確認
-8. `/var/log/journal` が存在するか確認する
-   ※ 無ければ journald は揮発設定。再起動でログが消える
+8. journald の保存先を確認する（`systemd-analyze cat-config systemd/journald.conf` の `Storage=` と `/var/log/journal` の有無）
+   ※ 既定の `Storage=auto` では、`/var/log/journal` が無いと揮発保存になり、再起動でログが消える
 
 ### 有事
 
