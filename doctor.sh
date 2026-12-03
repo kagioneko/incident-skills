@@ -43,36 +43,53 @@ done
 #   (3) 実環境での動作: モデルセッションで実際に止まることの確認。doctor では検査できない
 [ "$AUTO_INVOCATION_CONTROL" = verified ] && ok 'automatic-invocation control exists in runtime spec (adapter); real-session behaviour is NOT tested here, see RUNTIME_SUPPORT.md' || warn 'automatic-invocation control UNKNOWN; privileged skills must remain opt-in'
 
-# 完全な YAML パーサーは使えない前提なので、曖昧なものは合格にしない方針で検査する。
-#   - キー名は、引用されていても・フロー形式の中でも・どこに書かれていても数える
-#   - 数がちょうど1で、その1行が期待どおりの素の形のときだけ合格
-#   - アンカー・エイリアス・マージキー・タグ（& * << !!）があれば不合格
-# Claude Code: 1行目の "---" から閉じの "---" までの frontmatter に
-#   disable-model-invocation: true がちょうど1行
+# 完全な YAML パーサーは使えない前提なので、このリポジトリが生成する「限定された書式」だけを
+# 合格にする。解釈できない構文（明示キー "? "、引用・エスケープされたキー、フロー形式 {…} […]、
+# アンカー・エイリアス・タグ、重複キー）は、安全な設定に見えても不合格にする。
+#
+# Claude Code: 1行目 "---" から閉じ "---" までの frontmatter。
+#   最上位の行は「小文字・数字・ハイフンのキー: 値」か、インデントされた継続行だけ。
+#   最上位キーの重複は不可。disable-model-invocation: true がちょうど1行。
 claude_frontmatter_ok() {
   awk 'NR == 1 { if ($0 !~ /^---[[:space:]]*$/) exit 1; next }
     /^---[[:space:]]*$/ { closed = 1; exit }
-    /(^|[[:space:]{,])[&*!]|<</ { bad = 1 }
-    /disable-model-invocation/ {
-      n++
-      if ($0 ~ /^disable-model-invocation:[[:space:]]*true[[:space:]]*$/) t++
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]/ { next }
+    $0 !~ /^[a-z0-9][a-z0-9-]*:([[:space:]]|$)/ { bad = 1; next }
+    {
+      key = $0; sub(/:.*/, "", key)
+      if (seen[key]++) bad = 1
+      val = $0; sub(/^[^:]*:[[:space:]]*/, "", val)
+      if (val ~ /^[&*!{[]/) bad = 1
+      if (key == "disable-model-invocation") { n++; if (val ~ /^true[[:space:]]*$/) t++ }
     }
     END { if (!closed || bad || n != 1 || t != 1) exit 1 }' "$1"
 }
 
-# Codex: 最上位の素の "policy:" がちょうど1行、その直下（2文字インデント）に
-#   allow_implicit_invocation: false がちょうど1行。ファイル中の同名の記述は他に無いこと
+# Codex: agents/openai.yaml。許すのは次の行だけ:
+#   空行・コメント / 最上位 "key:"（値なし）/ 2文字インデントの "key: 値"
+#   値はプレーンな英数字等か、バックスラッシュを含まない二重引用符の文字列。
+#   キーの重複は（最上位・同じ親の下とも）不可。
+#   policy: の下に allow_implicit_invocation: false がちょうど1行。
 codex_policy_ok() {
-  awk '/(^|[[:space:]{,])[&*!]|<</ { bad = 1 }
-    /policy/ && /^[^[:space:]#]/ && $0 !~ /^(interface|[A-Za-z_]+_policy):/ {
-      if ($0 ~ /^["\047]?policy["\047]?[[:space:]]*:/) npol++
+  awk '/^[[:space:]]*(#.*)?$/ { next }
+    /^[a-z_]+:[[:space:]]*$/ {
+      top = $0; sub(/:.*/, "", top)
+      if (seen[top]++) bad = 1
+      next
     }
-    /^[^[:space:]#][^:]*:/ { inpol = ($0 ~ /^policy:[[:space:]]*$/); next }
-    /allow_implicit_invocation/ {
-      n++
-      if (inpol && $0 ~ /^  allow_implicit_invocation:[[:space:]]*false[[:space:]]*$/) f++
+    /^  [a-z_]+:[[:space:]]+("[^"\\]*"|[A-Za-z0-9_.\/$-][A-Za-z0-9_.\/$ -]*)[[:space:]]*$/ {
+      if (top == "") { bad = 1; next }
+      key = $0; sub(/^  /, "", key); sub(/:.*/, "", key)
+      if (seen[top SUBSEP key]++) bad = 1
+      if (key == "allow_implicit_invocation") {
+        n++
+        if (top == "policy" && $0 ~ /^  allow_implicit_invocation:[[:space:]]*false[[:space:]]*$/) f++
+      }
+      next
     }
-    END { if (bad || npol != 1 || n != 1 || f != 1) exit 1 }' "$1"
+    { bad = 1 }
+    END { if (bad || n != 1 || f != 1) exit 1 }' "$1"
 }
 if [ "$RUNTIME" = codex ]; then
   for skill in incident-containment incident-cleanup; do

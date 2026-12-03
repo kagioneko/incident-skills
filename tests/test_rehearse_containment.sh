@@ -47,6 +47,8 @@ gone(){ local pid="$1"; [ -n "$pid" ] || return 1; for _ in 1 2 3 4 5; do kill -
 echo 'iptables -N IR_CONTAINMENT_IN' > "$TMP/apply.sh"
 echo 'exit 3' > "$TMP/apply_fail.sh"
 printf 'sleep 30\niptables -N IR_CONTAINMENT_IN\n' > "$TMP/apply_slow.sh"
+printf '(sleep 15; iptables -N IR_CONTAINMENT_IN) &\nexit 3\n' > "$TMP/apply_bgfail.sh"
+printf '(trap "" TERM; sleep 15; iptables -N IR_CONTAINMENT_IN) &\nexit 0\n' > "$TMP/apply_bgok.sh"
 
 # --- 引数 ---
 reset_state
@@ -104,6 +106,17 @@ expect_rc "slow apply is stopped" 1 $?
 sleep 12
 if [ ! -e "$STUB_STATE/iptables/IR_CONTAINMENT_IN" ]; then ok "no chain added after apply limit"; else ng "no chain added after apply limit"; fi
 pid="$(deadman_pid "$TMP/o6")"; gone "$pid" && ok "deadman cancelled after slow-apply rollback" || { ng "deadman cancelled after slow-apply rollback"; kill -- "-$pid" 2>/dev/null; }
+
+# --- 適用スクリプトが残したバックグラウンド処理も止める（失敗で即終了・TERM を無視する子）---
+for v in bgfail bgok; do
+    reset_state
+    printf 'REHEARSE-EXECUTE\nOK\n' | run --execute --apply "$TMP/apply_$v.sh" --timeout 60 >"$TMP/o_$v" 2>&1
+    rc=$?
+    sleep 18
+    if [ ! -e "$STUB_STATE/iptables/IR_CONTAINMENT_IN" ]; then ok "leftover child of apply ($v) cannot add chain later"; else ng "leftover child of apply ($v) cannot add chain later"; fi
+    pid="$(deadman_pid "$TMP/o_$v")"; [ -n "$pid" ] && kill -- "-$pid" 2>/dev/null
+    [ "$v" = bgfail ] && expect_rc "apply failure with background child exits 1" 1 "$rc"
+done
 
 # --- 照会できなければ「消えた」と判定せず、タイマーを残す ---
 reset_state

@@ -75,7 +75,7 @@ echo
 
 # ---------------------------------------------------------------------
 echo "=== 1. 必要なコマンド ==="
-for c in iptables ip6tables ss ip timeout; do
+for c in iptables ip6tables ss ip timeout pgrep; do
     if command -v "$c" >/dev/null 2>&1; then ok "$c"; else warn "$c がありません"; fi
 done
 if command -v setsid >/dev/null 2>&1 && command -v nohup >/dev/null 2>&1; then
@@ -374,8 +374,34 @@ echo "[$(date -Is)] 適用開始 $APPLY" >> "$LOG"
 # 制限がないと、タイマーが先に発火（空振り）したあとで隔離だけが入り得る。
 APPLY_LIMIT=$(( TIMEOUT / 3 ))
 APPLY_START=$(date +%s)
-if ! timeout --kill-after=5 "$APPLY_LIMIT" bash "$APPLY"; then
-    echo "★ 適用スクリプトが失敗したか、${APPLY_LIMIT}秒以内に終わりませんでした。止めてからロールバックします。" >&2
+# timeout は自分のプロセスグループを作るので、そのグループ ID で適用側の子孫をまとめて止められる。
+# 適用スクリプトが残したバックグラウンド処理が、ロールバックの後でルールを足すのを防ぐため、
+# 終わり方（成功・失敗・時間切れ）にかかわらず、グループが空になったことを確かめてから先へ進む。
+# 限界: 自分で新しいセッションを作って抜け出す（setsid・二重 fork）処理までは追えない。
+timeout --kill-after=5 "$APPLY_LIMIT" bash "$APPLY" < /dev/null &
+APPLY_PG=$!
+wait "$APPLY_PG"; APPLY_RC=$?
+
+stop_apply_group() {
+    kill -TERM -- "-$APPLY_PG" 2>/dev/null
+    local i
+    for i in 1 2 3 4 5; do pgrep -g "$APPLY_PG" >/dev/null 2>&1 || return 0; sleep 1; done
+    kill -KILL -- "-$APPLY_PG" 2>/dev/null
+    for i in 1 2 3; do pgrep -g "$APPLY_PG" >/dev/null 2>&1 || return 0; sleep 1; done
+    return 1
+}
+if ! stop_apply_group; then
+    echo "★ 適用スクリプトのプロセスが残っています（グループ $APPLY_PG）。デッドマンスイッチは解除せず、ロールバックを待ちます。" >&2
+    bash "$ROLLBACK" || true
+    exit 1
+fi
+if pgrep -g "$APPLY_PG" >/dev/null 2>&1; then
+    echo "★ 適用スクリプトのプロセスが残っています。中止します（タイマーは残します）。" >&2
+    exit 1
+fi
+
+if [ "$APPLY_RC" -ne 0 ]; then
+    echo "★ 適用スクリプトが失敗したか、${APPLY_LIMIT}秒以内に終わりませんでした（rc=$APPLY_RC）。ロールバックします。" >&2
     if do_rollback; then cancel_deadman; fi
     exit 1
 fi

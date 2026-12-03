@@ -48,6 +48,7 @@ echo "ssh-ed25519 AAAA..." >> /usr/.system/.ssh/authorized_keys
 # すべてのマウントを列挙し、種類ごとに「探す / 除外（理由つき）」を記録してから、それぞれを -xdev で探す
 findmnt -rn -o TARGET,FSTYPE > "$OUT/mounts.txt"
 while read -r m t; do
+    m="$(printf '%b' "$m")"   # findmnt -r は空白等を \x20 のように書くので元に戻す
     case "$t" in
         proc|sysfs|cgroup*|devpts|mqueue|debugfs|tracefs|securityfs|pstore|bpf|configfs|fusectl|autofs|binfmt_misc)
             printf '%s\t%s\t除外（擬似ファイルシステム）\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"; continue ;;
@@ -55,7 +56,8 @@ while read -r m t; do
             printf '%s\t%s\t未探索（ネットワーク/FUSE。必要なら別途）\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"; continue ;;
     esac
     printf '%s\t%s\t探索\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"
-    find "$m" -xdev -type f -name 'authorized_keys*' 2>>"$OUT/authkeys_find_errors.txt"
+    find "$m" -xdev -type f -name 'authorized_keys*' 2>>"$OUT/authkeys_find_errors.txt" \
+        || printf '%s\t%s\t不完全（find がエラー）\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"
 done < "$OUT/mounts.txt" | sort -u > "$OUT/authkeys_found.txt"
 # overlay（コンテナ）・tmpfs も探索対象に入る。探索エラーは authkeys_find_errors.txt に残る
 ```
