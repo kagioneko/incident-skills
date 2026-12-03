@@ -50,18 +50,24 @@ done
 # Claude Code: 1行目 "---" から閉じ "---" までの frontmatter。
 #   最上位の行は「小文字・数字・ハイフンのキー: 値」か、インデントされた継続行だけ。
 #   最上位キーの重複は不可。disable-model-invocation: true がちょうど1行。
+#   値は「同じ行で終わる」形だけ: 素の値（引用符・記号で始まらない）、同じ行で閉じる引用、
+#   またはブロックスカラー（> や |）。インデントされた継続行は、ブロックスカラーの直後だけ許す。
 claude_frontmatter_ok() {
   awk 'NR == 1 { if ($0 !~ /^---[[:space:]]*$/) exit 1; next }
     /^---[[:space:]]*$/ { closed = 1; exit }
     /^[[:space:]]*$/ { next }
-    /^[[:space:]]/ { next }
+    /^[[:space:]]/ { if (!inblock) bad = 1; next }
+    { inblock = 0 }
     $0 !~ /^[a-z0-9][a-z0-9-]*:([[:space:]]|$)/ { bad = 1; next }
     {
       key = $0; sub(/:.*/, "", key)
       if (seen[key]++) bad = 1
-      val = $0; sub(/^[^:]*:[[:space:]]*/, "", val)
-      if (val ~ /^[&*!{[]/) bad = 1
-      if (key == "disable-model-invocation") { n++; if (val ~ /^true[[:space:]]*$/) t++ }
+      val = $0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/[[:space:]]+$/, "", val)
+      if (val ~ /^[>|][-+0-9]*$/) inblock = 1
+      else if (val ~ /^"[^"\\]*"$/ || val ~ /^\047[^\047]*\047$/) ;
+      else if (val ~ /^[A-Za-z0-9_.\/-][^#]*$/ && val !~ /[:]( |$)/) ;
+      else if (val != "") bad = 1
+      if (key == "disable-model-invocation") { n++; if (val == "true") t++ }
     }
     END { if (!closed || bad || n != 1 || t != 1) exit 1 }' "$1"
 }

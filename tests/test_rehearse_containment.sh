@@ -30,6 +30,8 @@ printf '#!/usr/bin/env bash\ncase "$*" in "link show lo") exit 0;; *) exit 1;; e
 printf '#!/usr/bin/env bash\necho header\n' > "$STUB/ss"
 printf '#!/usr/bin/env bash\necho "nf_conntrack 1 0"\n' > "$STUB/lsmod"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB/sshd"
+REAL_PGREP="$(command -v pgrep)"
+printf '#!/usr/bin/env bash\n[ -n "${STUB_PGREP_FAIL:-}" ] && exit 3\nexec %q "$@"\n' "$REAL_PGREP" > "$STUB/pgrep"
 chmod +x "$STUB"/*
 export PATH="$STUB:$PATH"
 export TMPDIR="$TMP"
@@ -117,6 +119,14 @@ for v in bgfail bgok; do
     pid="$(deadman_pid "$TMP/o_$v")"; [ -n "$pid" ] && kill -- "-$pid" 2>/dev/null
     [ "$v" = bgfail ] && expect_rc "apply failure with background child exits 1" 1 "$rc"
 done
+
+# --- pgrep が失敗したら「空」とみなさず、タイマーを残して失敗 ---
+reset_state
+printf 'REHEARSE-EXECUTE\nOK\n' | STUB_PGREP_FAIL=1 run --execute --apply "$TMP/apply.sh" --timeout 60 >"$TMP/o8" 2>&1
+expect_rc "pgrep failure is not 'group empty'" 1 $?
+pid="$(deadman_pid "$TMP/o8")"
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then ok "deadman kept when pgrep fails"; else ng "deadman kept when pgrep fails"; fi
+[ -n "$pid" ] && kill -- "-$pid" 2>/dev/null
 
 # --- 照会できなければ「消えた」と判定せず、タイマーを残す ---
 reset_state

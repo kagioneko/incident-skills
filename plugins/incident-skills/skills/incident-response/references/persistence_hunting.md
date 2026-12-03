@@ -48,7 +48,7 @@ echo "ssh-ed25519 AAAA..." >> /usr/.system/.ssh/authorized_keys
 # すべてのマウントを列挙し、種類ごとに「探す / 除外（理由つき）」を記録してから、それぞれを -xdev で探す
 findmnt -rn -o TARGET,FSTYPE > "$OUT/mounts.txt"
 while read -r m t; do
-    m="$(printf '%b' "$m")"   # findmnt -r は空白等を \x20 のように書くので元に戻す
+    printf -v m '%b' "$m"     # findmnt -r は空白等を \x20 のように書くので元に戻す（末尾の改行も保つ）
     case "$t" in
         proc|sysfs|cgroup*|devpts|mqueue|debugfs|tracefs|securityfs|pstore|bpf|configfs|fusectl|autofs|binfmt_misc)
             printf '%s\t%s\t除外（擬似ファイルシステム）\n' "$m" "$t" >> "$OUT/authkeys_scope.txt"; continue ;;

@@ -382,21 +382,42 @@ timeout --kill-after=5 "$APPLY_LIMIT" bash "$APPLY" < /dev/null &
 APPLY_PG=$!
 wait "$APPLY_PG"; APPLY_RC=$?
 
+# 0: グループにプロセスが残っている / 1: 空 / 2: 照会できない（pgrep の 2・3 等）
+group_state() {
+    pgrep -g "$APPLY_PG" >/dev/null 2>&1
+    case $? in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
 stop_apply_group() {
+    local i st
     kill -TERM -- "-$APPLY_PG" 2>/dev/null
-    local i
-    for i in 1 2 3 4 5; do pgrep -g "$APPLY_PG" >/dev/null 2>&1 || return 0; sleep 1; done
+    for i in 1 2 3 4 5; do
+        group_state; st=$?
+        [ "$st" -eq 1 ] && return 0
+        [ "$st" -eq 2 ] && break
+        sleep 1
+    done
     kill -KILL -- "-$APPLY_PG" 2>/dev/null
-    for i in 1 2 3; do pgrep -g "$APPLY_PG" >/dev/null 2>&1 || return 0; sleep 1; done
+    for i in 1 2 3; do
+        group_state; st=$?
+        [ "$st" -eq 1 ] && return 0
+        [ "$st" -eq 2 ] && return 2
+        sleep 1
+    done
     return 1
 }
-if ! stop_apply_group; then
-    echo "★ 適用スクリプトのプロセスが残っています（グループ $APPLY_PG）。デッドマンスイッチは解除せず、ロールバックを待ちます。" >&2
+stop_apply_group; GST=$?
+if [ "$GST" -ne 0 ]; then
+    if [ "$GST" -eq 2 ]; then
+        echo "★ 適用スクリプトのプロセスが残っていないか照会できません（pgrep の失敗）。" >&2
+    else
+        echo "★ 適用スクリプトのプロセスが残っています（グループ $APPLY_PG）。" >&2
+    fi
+    echo "  デッドマンスイッチは解除しません。ロールバックを試み、タイマーにも任せます。" >&2
     bash "$ROLLBACK" || true
-    exit 1
-fi
-if pgrep -g "$APPLY_PG" >/dev/null 2>&1; then
-    echo "★ 適用スクリプトのプロセスが残っています。中止します（タイマーは残します）。" >&2
     exit 1
 fi
 
