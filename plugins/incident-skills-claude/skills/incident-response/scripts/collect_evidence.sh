@@ -10,8 +10,25 @@
 #
 # 環境変数:
 #   IR_EVIDENCE_BASE   証拠の作成先（既定: /var/tmp。この下に専用の作業ディレクトリ ir-run.* を作る）
+#   IR_COLLECT_DOCKER_ENV=1
+#                      docker inspect を環境変数の値ごと保存する（既定では Env の値を
+#                      "<not collected>" に置き換えた版だけを保存する。下記参照）
 #
-# ★ 収集しないもの（v3.2 で sensitive モードを廃止）
+# ★ 出力全体を「認証情報を含み得る機密証拠」として扱うこと
+#
+#   既知の秘密ファイル（下記）は本文を収集しない。しかし、次のものには
+#   認証情報の本文が入り得るし、このスクリプトはそれらを収集する:
+#     シェル・DB 履歴 / AI エージェントのセッションログと設定（.mcp.json 等）/
+#     各種ログ / サービス設定 / docker logs
+#   「秘密を一切含まない」出力ではない。回収後はアクセス制限・暗号化保管し、
+#   AI や外部サービスへそのまま渡さないこと。
+#
+#   docker inspect の Config.Env には API キー等が入っていることが多い。
+#   既定では Env の「変数名」だけを残し、値は収集しない（jq が無ければ
+#   inspect 自体を収集せず、収集ギャップに記録する）。値まで必要な場合は
+#   IR_COLLECT_DOCKER_ENV=1 を付けるか、クリーンな環境で取得すること。
+#
+# ★ 本文を収集しない既知の秘密ファイル（v3.2 で sensitive モードを廃止）
 #
 #   /etc/shadow, /etc/gshadow, SSH秘密鍵, AI CLI の認証トークン本体
 #   → これらは「存在・パス・権限・サイズ・mtime・SHA-256」だけを inventory/ に記録する。
@@ -223,7 +240,8 @@ SELF_SHA="$(sha256sum "$0" 2>/dev/null | awk '{print $1}')"
 
 log "証拠収集開始 (v$COLLECTOR_VERSION / mode=$MODE)"
 log "出力先: $EVIDENCE_DIR"
-[ "$MODE" = "sensitive" ] || log "※ 秘密情報の本文は収集しません（存在・権限・SHA-256 のみ記録）"
+log "※ shadow・SSH秘密鍵・AI CLI の認証トークン本体は本文を収集しません（存在・権限・SHA-256 のみ記録）"
+log "※ ただし履歴・セッションログ・設定・ログには認証情報が含まれ得ます。出力全体を機密証拠として扱ってください"
 
 # =====================================================================
 # Phase 1: 揮発性の高いもの（RFC 3227 order of volatility）
@@ -295,14 +313,17 @@ for d in nginx apache2 httpd; do
     fi
 done
 
-# journald の永続化状態。「無い」こと自体が所見になる
+# journald の保存状態。ディレクトリの有無は観測事実として記録するだけで、
+# 実効設定（Storage= 等）と過去ブートの有無は別に記録する
+cap "journald 実効設定" "$L/journald_conf.txt" systemd-analyze cat-config systemd/journald.conf
+cap "journal ブート一覧" "$L/journal_list_boots.txt" journalctl --no-pager --list-boots
 if [ -d /var/log/journal ]; then
-    echo "persistent" > "$L/journal_storage.txt"
+    echo "/var/log/journal あり（永続保存の可能性。実効設定は journald_conf.txt を参照）" > "$L/journal_storage.txt"
     cap "journal(30日)" "$L/journal_30d.txt" journalctl --no-pager --since "-30 days"
 else
-    echo "volatile (/var/log/journal が存在しない = 再起動でログが消える設定)" \
+    echo "/var/log/journal なし（観測事実。実効設定と過去ブートの有無は journald_conf.txt / journal_list_boots.txt で確認）" \
         > "$L/journal_storage.txt"
-    gap missing "journal(永続)" "journald が揮発設定。過去のブートのログは存在しない"
+    gap missing "journal(永続)" "/var/log/journal が存在しない。過去ブートのログの有無は journal_list_boots.txt で確認"
     cap "journal(現ブート)" "$L/journal_current_boot.txt" journalctl --no-pager
 fi
 
@@ -311,7 +332,24 @@ if command -v docker >/dev/null 2>&1; then
     for cid in $(docker ps -aq 2>/dev/null); do
         cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | tr -d '/')"
         cap "dockerlog:${cname:-$cid}"     "$L/docker/${cname:-$cid}.log"          docker logs "$cid"
-        cap "dockerinspect:${cname:-$cid}" "$L/docker/${cname:-$cid}.inspect.json" docker inspect "$cid"
+        if [ "${IR_COLLECT_DOCKER_ENV:-0}" = "1" ]; then
+            cap "dockerinspect:${cname:-$cid}" "$L/docker/${cname:-$cid}.inspect.json" docker inspect "$cid"
+        elif command -v jq >/dev/null 2>&1; then
+            # 値は書き出さない（いったん平文で保存してから消す、という形も取らない）
+            if docker inspect "$cid" 2>>"$ERROR_LOG" \
+                | jq 'map(if (.Config.Env | type) == "array"
+                          then .Config.Env |= map(if type == "string" and test("=")
+                                                  then (split("=")[0]) + "=<not collected>"
+                                                  else "<not collected>" end)
+                          else . end)' \
+                > "$L/docker/${cname:-$cid}.inspect.env-redacted.json" 2>>"$ERROR_LOG"; then
+                gap skipped "dockerinspect-env:${cname:-$cid}" "Config.Env の値は既定で収集しない（IR_COLLECT_DOCKER_ENV=1 で収集）"
+            else
+                gap failed "dockerinspect:${cname:-$cid}" "docker inspect または jq が失敗"
+            fi
+        else
+            gap skipped "dockerinspect:${cname:-$cid}" "jq が無く Env の値を除けないため未収集（IR_COLLECT_DOCKER_ENV=1 で全文収集）"
+        fi
     done
     grab "docker daemon.json" /etc/docker/daemon.json "$L/docker/"
 fi
@@ -541,10 +579,20 @@ log "[8/8] 証拠セットの凍結・マニフェスト作成・パッケージ
 
 log "      証拠セットを凍結しました（以降は読み取りのみ）"
 
+# 通常ファイル以外（シンボリックリンク・ディレクトリ等）の一覧
+#   MANIFEST.sha256 は通常ファイルの本文しか照合できない。
+#   リンク先・種別・権限・所有者はここに書き、この一覧自体を MANIFEST でハッシュする。
+#   （ACL・拡張属性はアーカイブには入れているが、この照合の対象外）
+MANIFEST_OK=1
+(
+    cd "$EVIDENCE_DIR" || exit 1
+    find . ! -type f -printf '%y\t%m\t%U:%G\t%p\t%l\n' 2>>"$PACKAGING_LOG" \
+        | LC_ALL=C sort > MANIFEST_NONREGULAR.tsv
+) || MANIFEST_OK=0
+
 # マニフェスト
 #   相対パスで作る（絶対パスだと回収先で照合できない）
 #   マニフェスト自身を除外する（作成途中の自分をハッシュしないため）
-MANIFEST_OK=1
 (
     cd "$EVIDENCE_DIR" || exit 1
     find . -type f ! -path './MANIFEST.sha256' -print0 \
@@ -557,7 +605,7 @@ if [ ! -s "$EVIDENCE_DIR/MANIFEST.sha256" ]; then
 fi
 
 if [ "$MANIFEST_OK" -eq 0 ]; then
-    echo "WARNING: マニフェストの作成に問題があります。完全性の検証ができません。" \
+    echo "ERROR: マニフェストの作成に問題があります。完全性の検証ができません。" \
         | tee -a "$PACKAGING_LOG" >&2
 fi
 
@@ -568,8 +616,12 @@ VERIFY_OK=1
 if [ "$VERIFY_OK" -eq 1 ]; then
     log "      マニフェスト自己検証: 一致"
 else
-    echo "WARNING: マニフェストと実ファイルが一致しません。" | tee -a "$PACKAGING_LOG" >&2
+    echo "ERROR: マニフェストと実ファイルが一致しません。" | tee -a "$PACKAGING_LOG" >&2
 fi
+# マニフェストに問題があっても、証拠は捨てずにアーカイブまで作る。
+# ただし完了表示を「不完全」にし、最後に非ゼロで終了する。
+INTEGRITY_OK=1
+[ "$MANIFEST_OK" -eq 1 ] && [ "$VERIFY_OK" -eq 1 ] || INTEGRITY_OK=0
 
 # パッケージング
 ARCHIVE="${WORK_DIR}/ir-evidence.${RUN_ID}.tar.gz"
@@ -602,7 +654,7 @@ MYIP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 cat <<EOF
 
 =========================================================
- 証拠パッケージ作成完了
+ $([ "$INTEGRITY_OK" -eq 1 ] && echo "証拠パッケージ作成完了" || echo "★ 証拠パッケージ作成（不完全: 完全性を検証できません）")
 =========================================================
  モード     : $MODE  (collector v$COLLECTOR_VERSION)
  アーカイブ : $ARCHIVE
@@ -610,6 +662,7 @@ cat <<EOF
  SHA-256    :
 $(cat "${ARCHIVE}.sha256")
 
+ マニフェスト作成    : $([ "$MANIFEST_OK" -eq 1 ] && echo "OK" || echo "★失敗（$PACKAGING_LOG を確認）")
  マニフェスト自己検証: $([ "$VERIFY_OK" -eq 1 ] && echo "一致" || echo "★不一致（要確認）")
 
  収集ギャップ:
@@ -622,8 +675,8 @@ $(cat "${ARCHIVE}.sha256")
    scp root@${MYIP:-<host>}:$ARCHIVE ./evidence/original/
    scp root@${MYIP:-<host>}:${ARCHIVE}.sha256 ./evidence/original/
 
- 回収後に必ず実行:
-   sha256sum -c $(basename "$ARCHIVE").sha256
+ 回収後に必ず実行（アーカイブと .sha256 を置いたディレクトリで）:
+   cd ./evidence/original/ && sha256sum -c $(basename "$ARCHIVE").sha256
 
 ---------------------------------------------------------
  収集していないもの
@@ -638,9 +691,12 @@ $(cat "${ARCHIVE}.sha256")
  使用してください。
 
  ただし、以下には秘密情報が含まれる可能性があります:
-   シェル履歴 / DB履歴 / AIエージェントのセッションログ / .mcp.json
+   シェル履歴 / DB履歴 / AIエージェントのセッションログと設定（.mcp.json 等）/
+   各種ログ / サービス設定 / docker logs
  これらは実行者の特定に必要なため収集しています。
- 回収したデータは、認証情報を含む前提で取り扱ってください。
+ 回収したデータ全体を、認証情報を含む機密証拠として取り扱ってください
+ （アクセス制限・暗号化保管。AI や外部サービスへそのまま渡さない）。
+ docker inspect の環境変数の値は、既定では収集していません。
 
 ---------------------------------------------------------
  重要: このハッシュを同じサーバー上だけに置かない
@@ -649,7 +705,9 @@ $(cat "${ARCHIVE}.sha256")
  両方を書き換えられます。上記の SHA-256 を、いますぐ
  別経路へ退避してください。
 
- これで検証できるのは「収集後に証拠セットが変化していないこと」です。
+ これで検証できるのは「収集後に、通常ファイルの本文と、
+ MANIFEST_NONREGULAR.tsv に記録したリンク先・種別・権限が変化していないこと」です。
+ 通常ファイルの権限・所有者・ACL・拡張属性は照合の対象外です。
  侵害ホスト上で生成した時点の真正性までは保証できません。
 
    - スマートフォンのメモ / 写真
@@ -668,4 +726,8 @@ $(cat "${ARCHIVE}.sha256")
 
 EOF
 
+if [ "$INTEGRITY_OK" -ne 1 ]; then
+    log "不完全（マニフェストの作成または自己検証に失敗。missing=$GAP_MISSING failed=$GAP_FAILED skipped=$GAP_SKIPPED）"
+    exit 3
+fi
 log "完了（missing=$GAP_MISSING failed=$GAP_FAILED skipped=$GAP_SKIPPED）"

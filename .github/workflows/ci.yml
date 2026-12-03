@@ -202,12 +202,46 @@ jobs:
           cd x/*/ && sha256sum -c MANIFEST.sha256 --quiet
           echo "archive checksum and manifest verified"
 
-      - name: Secret material must not be collected
+      - name: Secret material must not be collected (planted dummy secrets, quick and full)
+        # CI の使い捨てランナー専用（ホームにダミーの秘密ファイルを置く。既存ファイルがあれば中止）
+        timeout-minutes: 30
         run: |
-          export IR_EVIDENCE_BASE=$(mktemp -d)
-          bash plugins/incident-skills/skills/incident-response/scripts/collect_evidence.sh quick > /dev/null
-          listing="$(tar tzf "$IR_EVIDENCE_BASE"/ir-run.*/*.tar.gz)" || { echo "::error::cannot read archive"; exit 1; }
-          if printf '%s\n' "$listing" | grep -E 'auth/shadow$|auth/gshadow$|ssh_full|credentials\.json$'; then
-            echo "::error::secret file bodies were collected"; exit 1
-          fi
-          echo "no files with the listed secret names in the archive"
+          set -u
+          marker="IRTEST_SECRET_$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          planted=(
+            "$HOME/.ssh/id_ed25519"
+            "$HOME/.claude/.credentials.json"
+            "$HOME/.codex/auth.json"
+            "$HOME/.gemini/oauth_creds.json"
+          )
+          for f in "${planted[@]}"; do
+            [ ! -e "$f" ] || { echo "::error::refusing to overwrite existing $f"; exit 1; }
+            mkdir -p "$(dirname "$f")"
+            printf '%s\n' "$marker" > "$f"
+            chmod 600 "$f"
+          done
+          fail=0
+          for mode in quick full; do
+            base="$(mktemp -d)"
+            rc=0
+            IR_EVIDENCE_BASE="$base" bash plugins/incident-skills/skills/incident-response/scripts/collect_evidence.sh "$mode" > /dev/null || rc=$?
+            [ "$rc" -eq 0 ] || { echo "::error::collector ($mode) exited $rc"; fail=1; }
+            arch=("$base"/ir-run.*/*.tar.gz)
+            [ -f "${arch[0]}" ] || { echo "::error::no archive ($mode)"; fail=1; continue; }
+            x="$(mktemp -d)"
+            tar xzf "${arch[0]}" -C "$x" || { echo "::error::cannot read archive ($mode)"; fail=1; continue; }
+            # 本文（マーカー）がアーカイブのどこにも無いこと（別名・連結も含めて内容で調べる）
+            if grep -r -l -F "$marker" "$x"; then
+              echo "::error::planted secret body found in $mode archive"; fail=1
+            fi
+            # 一覧の上でも、既知の秘密ファイル名が無いこと
+            if tar tzf "${arch[0]}" | grep -E 'auth/shadow$|auth/gshadow$|ssh_full|id_ed25519$|\.credentials\.json$|/auth\.json$|oauth_creds\.json$'; then
+              echo "::error::secret file names found in $mode archive"; fail=1
+            fi
+            # 指紋（inventory）は残っていること
+            if ! grep -r -q -F "$HOME/.claude/.credentials.json" "$x"/*/inventory/ 2>/dev/null; then
+              echo "::error::inventory of planted credential missing ($mode)"; fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ] && echo "planted secret bodies were not collected in quick or full mode (inventory present)"
+          exit $fail
