@@ -63,26 +63,15 @@ IR_TRUSTED_INTERFACE="tailscale0"              # またはインターフェー�
 
 **修正**: 既存設定を全消しせず、**専用チェーンで最小差分**にする。
 
-```bash
-# 実行前に保存
-iptables-save  > /root/ir_backup/iptables.rules
-ip6tables-save > /root/ir_backup/ip6tables.rules
-nft list ruleset > /root/ir_backup/nftables.rules
+> [!CAUTION]
+> **当時の修正例（1つのチェーンを INPUT と OUTPUT の両方から呼ぶ形）は、その後 P0-1 で
+> 危険と分かり廃止した。** 送信用の例外が受信側でも効き、外から到達できるポートが
+> 生まれる（FAILURES.md 参照）。旧コードはここに載せない。
+> 現行の正本は `incident-containment/SKILL.md` の `IR_CONTAINMENT_IN` / `_OUT` / `_FWD` に
+> 方向別に分けた構成と、`plan_tool.sh rules` が生成するコマンド。
 
-# 隔離は専用チェーンで
-iptables -N IR_CONTAINMENT
-iptables -I INPUT  1 -j IR_CONTAINMENT
-iptables -I OUTPUT 1 -j IR_CONTAINMENT
-# ... ルールは IR_CONTAINMENT チェーンにのみ追加
-
-# ロールバックはチェーン削除だけ
-iptables -D INPUT  -j IR_CONTAINMENT
-iptables -D OUTPUT -j IR_CONTAINMENT
-iptables -F IR_CONTAINMENT
-iptables -X IR_CONTAINMENT
-```
-
-利点: 既存FWを壊さない / 実施内容が特定できる / 戻すのが確実
+当時の考え方（既存FWを壊さない / 実施内容が特定できる / 戻すのが確実）は、
+方向別チェーンの構成に引き継いでいる。
 
 ---
 

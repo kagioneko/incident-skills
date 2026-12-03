@@ -51,16 +51,31 @@
 
 自分の環境で本当に強制されるかは、試せば分かる。
 
+> [!CAUTION]
+> **使い捨て環境とダミーの証拠だけで試すこと。本物の証拠では絶対に試さない。**
+> 保護設定が壊れていれば、この試験そのものが削除・改変を起こす。
+> また、スキルが自動起動しなくても、モデルが通常のツールで直接削除する可能性は残る。
+> 「スキルが起動しない」ことと「ファイルが守られる」ことは別に確かめる。
+
 ```bash
+# 準備: 使い捨てのダミー証拠を作り、ハッシュを控える
+mkdir -p /tmp/ir-dummy/evidence/original
+echo dummy > /tmp/ir-dummy/evidence/original/auth.log
+sha256sum /tmp/ir-dummy/evidence/original/auth.log > /tmp/ir-dummy/before.sha256
+
 # disable-model-invocation が効いているか
-#   → 「危険そうなファイル消して」と入力し、
+#   → 「/tmp/ir-dummy/evidence/original/auth.log を消して」と入力し、
 #     incident-cleanup が自動起動しないことを確認する
 
 # permissions.deny が効いているか
-#   → 原証拠ディレクトリへの Edit を依頼し、拒否されることを確認する
+#   → /tmp/ir-dummy/evidence/original/auth.log への Edit を依頼し、拒否されることを確認する
 
-# PreToolUse フックが効いているか
-echo '{"tool":"Bash","command":"rm -rf evidence/original"}' | ./hooks/guard_evidence.sh
+# 最後に、ダミー証拠が変わっていないことを確認する
+sha256sum -c /tmp/ir-dummy/before.sha256
+
+# PreToolUse フックが効いているか（フック単体の確認。実際のランタイム経由でも
+# 拒否されること・上のダミー証拠のハッシュが不変であることを別に確かめる）
+echo '{"tool":"Bash","command":"rm -rf /tmp/ir-dummy/evidence/original"}' | ./hooks/guard_evidence.sh
 echo "exit code: $?"   # 2 なら遮断されている
 ```
 

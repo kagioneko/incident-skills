@@ -162,8 +162,12 @@ jobs:
         run: |
           fail=0
           # 隔離コードで単一チェーンを両方向から呼んでいないか
-          if grep -rn '^iptables -A IR_CONTAINMENT ' --include='*.md' --include='*.sh' .; then
+          if grep -rnE '^\s*(ip6?tables) +(-[ADIN]|-[ADI] +(INPUT|OUTPUT|FORWARD)( +[0-9]+)? +-j|-F|-X) *IR_CONTAINMENT( |$)' --include='*.md' --include='*.sh' .; then
             echo "::error::shared IR_CONTAINMENT chain detected (must be _IN/_OUT/_FWD)"; fail=1
+          fi
+          # 同じ隔離チェーンへ INPUT と OUTPUT の両方からジャンプしていないか（旧構造の回帰）
+          if grep -rnE '(INPUT|OUTPUT|FORWARD)( +[0-9]+)? +-j +IR_CONTAINMENT( |$)' --include='*.md' --include='*.sh' .; then
+            echo "::error::jump to shared IR_CONTAINMENT chain detected"; fail=1
           fi
           # ロールバックとして ufw reset を提示していないか
           if grep -rn '^\s*sudo\? \?ufw --force reset' --include='*.md' .; then

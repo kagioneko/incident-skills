@@ -77,35 +77,83 @@ for skill in $skills; do
 done
 
 apply_runtime_metadata() {
+  # 失敗したら非ゼロを返す（呼び出し側で中止して元に戻す）
   skill_name=$1
   skill_dir=$2
   if [ "$RUNTIME" = claude-code ] && [ "$skill_name" != incident-response ]; then
-    metadata_tmp="$(mktemp "${TMPDIR:-/tmp}/incident-skill-frontmatter.XXXXXX")" || die 'mktemp failed'
-    awk 'BEGIN { separators=0 }
-      /^---[[:space:]]*$/ {
+    metadata_tmp="$(mktemp "$skill_dir/.SKILL.md.XXXXXX")" || return 1
+    # 1行目が "---" で始まる frontmatter の、閉じの "---" の直前に入れる。
+    # 1行目が "---" でなければ frontmatter が無いとみなして失敗させる。
+    awk 'BEGIN { separators=0; inserted=0 }
+      NR == 1 && $0 !~ /^---[[:space:]]*$/ { exit 3 }
+      /^---[[:space:]]*$/ && separators < 2 {
         separators++
-        if (separators == 2) print "disable-model-invocation: true"
+        if (separators == 2) { print "disable-model-invocation: true"; inserted=1 }
       }
       { print }
-    ' "$skill_dir/SKILL.md" > "$metadata_tmp"
-    mv -- "$metadata_tmp" "$skill_dir/SKILL.md"
+      END { if (!inserted) exit 3 }
+    ' "$skill_dir/SKILL.md" > "$metadata_tmp" || { rm -f -- "$metadata_tmp"; return 1; }
+    # frontmatter が閉じていなければ行が入らない。黙って成功にしない
+    grep -q '^disable-model-invocation: true$' "$metadata_tmp" || { rm -f -- "$metadata_tmp"; return 1; }
+    mv -- "$metadata_tmp" "$skill_dir/SKILL.md" || { rm -f -- "$metadata_tmp"; return 1; }
   fi
+  return 0
 }
 
 [ "$MODE" = apply ] || { note 'DRY-RUN complete; no files changed.'; exit 0; }
-mkdir -p "$TARGET"
-MANIFEST="$TARGET/.incident-skills-install.tsv"
-tmp_manifest="$(mktemp "${TMPDIR:-/tmp}/incident-skills-manifest.XXXXXX")" || die 'mktemp failed'
-trap 'rm -f "$tmp_manifest"' EXIT
-printf 'schema_version\t1\nruntime\t%s\ninstalled_at_utc\t%s\n' "$RUNTIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_manifest"
+mkdir -p -- "$TARGET" || die "cannot create target: $TARGET"
+
+# 1) 同じファイルシステム上の一時ディレクトリに新しい版を全部用意して検証する
+# 2) 検証が済んでから、旧版を退避して新版へ切り替える
+# 3) 途中で失敗したら、退避した旧版を戻し、非ゼロで終了する（"Installed" を出さない）
+STAGE="$(mktemp -d "$TARGET/.incident-skills-stage.XXXXXX")" || die "mktemp failed in $TARGET"
+SWITCHED=""
+cleanup_stage() { [ -n "${STAGE:-}" ] && [ -d "$STAGE" ] && rm -rf -- "$STAGE"; }
+rollback_and_die() {
+  msg=$1
+  for skill in $SWITCHED; do
+    dst="$TARGET/$skill"
+    rm -rf -- "$dst" || true
+    if [ -e "$STAGE/old/$skill" ]; then
+      mv -- "$STAGE/old/$skill" "$dst" || printf 'ERROR: could not restore %s (left at %s)\n' "$dst" "$STAGE/old/$skill" >&2
+    fi
+  done
+  if [ -d "$STAGE/old" ] && [ -n "$(ls -A "$STAGE/old" 2>/dev/null)" ]; then
+    printf 'ERROR: %s\nPrevious versions kept in %s\n' "$msg" "$STAGE/old" >&2
+    exit 1
+  fi
+  cleanup_stage
+  die "$msg (no changes left behind)"
+}
+trap 'cleanup_stage' EXIT
+
+mkdir -p -- "$STAGE/new" "$STAGE/old" || rollback_and_die 'cannot prepare staging directory'
 for skill in $skills; do
-  src="$ROOT/plugins/incident-skills/skills/$skill"; dst="$TARGET/$skill"
-  if [ -e "$dst" ]; then rm -rf -- "$dst"; fi
-  cp -R -- "$src" "$dst"
-  apply_runtime_metadata "$skill" "$dst"
-  : > "$dst/.incident-skills-managed"
-  printf 'skill\t%s\n' "$skill" >> "$tmp_manifest"
+  src="$ROOT/plugins/incident-skills/skills/$skill"; new="$STAGE/new/$skill"
+  cp -R -- "$src" "$new" || rollback_and_die "copy failed: $src"
+  apply_runtime_metadata "$skill" "$new" || rollback_and_die "could not set runtime metadata for $skill"
+  : > "$new/.incident-skills-managed" || rollback_and_die "could not mark $skill as managed"
+  [ -f "$new/SKILL.md" ] || rollback_and_die "staged $skill has no SKILL.md"
+  ( cd -- "$src" && find . -type f ) | while IFS= read -r f; do
+    [ -f "$new/$f" ] || { printf 'missing %s\n' "$f"; exit 1; }
+  done || rollback_and_die "staged $skill is incomplete"
 done
-mv -- "$tmp_manifest" "$MANIFEST"
+
+tmp_manifest="$STAGE/manifest.tsv"
+{
+  printf 'schema_version\t1\nruntime\t%s\ninstalled_at_utc\t%s\n' "$RUNTIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  for skill in $skills; do printf 'skill\t%s\n' "$skill"; done
+} > "$tmp_manifest" || rollback_and_die 'cannot write install manifest'
+
 trap - EXIT
+for skill in $skills; do
+  dst="$TARGET/$skill"
+  if [ -e "$dst" ]; then
+    mv -- "$dst" "$STAGE/old/$skill" || rollback_and_die "cannot move aside previous $dst"
+  fi
+  SWITCHED="$SWITCHED $skill"
+  mv -- "$STAGE/new/$skill" "$dst" || rollback_and_die "cannot install $dst"
+done
+mv -- "$tmp_manifest" "$TARGET/.incident-skills-install.tsv" || rollback_and_die 'cannot install manifest'
+cleanup_stage || printf 'WARNING: could not remove staging directory %s\n' "$STAGE" >&2
 note "Installed. Run: $ROOT/doctor.sh --runtime $RUNTIME --target $TARGET"

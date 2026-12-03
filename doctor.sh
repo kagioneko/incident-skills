@@ -37,20 +37,55 @@ for skill in incident-response incident-containment incident-cleanup; do
   elif [ "$skill" = incident-response ]; then fail 'incident-response missing'
   else warn "$skill not installed (safe default on unverified runtimes)"; fi
 done
-[ "$AUTO_INVOCATION_CONTROL" = verified ] && ok 'automatic-invocation control verified by adapter' || warn 'automatic-invocation control UNKNOWN; privileged skills must remain opt-in'
+# 表示を3段階に分ける:
+#   (1) 仕様: ランタイムの公式仕様に自動起動を止める設定がある（adapter の値）
+#   (2) 設定構造: この target のファイルで、その設定が正しい位置・値で入っている（下で検査）
+#   (3) 実環境での動作: モデルセッションで実際に止まることの確認。doctor では検査できない
+[ "$AUTO_INVOCATION_CONTROL" = verified ] && ok 'automatic-invocation control exists in runtime spec (adapter); real-session behaviour is NOT tested here, see RUNTIME_SUPPORT.md' || warn 'automatic-invocation control UNKNOWN; privileged skills must remain opt-in'
+
+# Claude Code: 1行目の "---" から閉じの "---" までの frontmatter の最上位に
+# disable-model-invocation: true が1つだけあり、他の値の同名キーが無いこと
+claude_frontmatter_ok() {
+  awk 'NR == 1 { if ($0 !~ /^---[[:space:]]*$/) exit 1; next }
+    /^---[[:space:]]*$/ { closed = 1; exit }
+    /^disable-model-invocation:/ {
+      n++
+      if ($0 ~ /^disable-model-invocation:[[:space:]]*true[[:space:]]*$/) t++
+    }
+    END { if (!closed || n != 1 || t != 1) exit 1 }' "$1"
+}
+
+# Codex: 最上位キー policy: の下（2文字インデント）に
+# allow_implicit_invocation: false が1つだけあり、policy: が1回だけ・他に同名キーが無いこと
+codex_policy_ok() {
+  awk '/^[^[:space:]#][^:]*:/ {
+      key = $0; sub(/:.*/, "", key)
+      if (key == "policy") {
+        npol++
+        if ($0 !~ /^policy:[[:space:]]*$/) bad = 1
+        inpol = 1
+      } else inpol = 0
+      next
+    }
+    /allow_implicit_invocation/ {
+      n++
+      if (inpol && $0 ~ /^  allow_implicit_invocation:[[:space:]]*false[[:space:]]*$/) f++
+    }
+    END { if (bad || npol != 1 || n != 1 || f != 1) exit 1 }' "$1"
+}
 if [ "$RUNTIME" = codex ]; then
   for skill in incident-containment incident-cleanup; do
     policy="$TARGET/$skill/agents/openai.yaml"
-    if [ -f "$policy" ] && grep -q '^  allow_implicit_invocation: false$' "$policy"; then
-      ok "$skill Codex implicit invocation disabled"
+    if [ -f "$policy" ] && codex_policy_ok "$policy"; then
+      ok "$skill Codex policy.allow_implicit_invocation=false (structure checked)"
     elif [ -f "$TARGET/$skill/SKILL.md" ]; then
       fail "$skill Codex implicit-invocation policy missing"
     fi
   done
 elif [ "$RUNTIME" = claude-code ]; then
   for skill in incident-containment incident-cleanup; do
-    if [ -f "$TARGET/$skill/SKILL.md" ] && grep -q '^disable-model-invocation: true$' "$TARGET/$skill/SKILL.md"; then
-      ok "$skill Claude automatic invocation disabled"
+    if [ -f "$TARGET/$skill/SKILL.md" ] && claude_frontmatter_ok "$TARGET/$skill/SKILL.md"; then
+      ok "$skill Claude frontmatter disable-model-invocation=true (structure checked)"
     elif [ -f "$TARGET/$skill/SKILL.md" ]; then
       fail "$skill Claude automatic-invocation frontmatter missing"
     fi
