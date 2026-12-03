@@ -79,6 +79,12 @@ D10="$TMP/doc-claude5"; cp -R "$CLAUDE_TARGET" "$D10"
 f="$D10/incident-cleanup/SKILL.md"
 { printf -- '---\nname: incident-cleanup\ndescription: "prefix\ndisable-model-invocation: true\n  suffix"\n---\n'; awk 'c>=2{print} /^---/{c++}' "$CLAUDE_TARGET/incident-cleanup/SKILL.md"; } > "$f"
 check doctor_fails claude-code "$D10"
+for badval in '|0' '>++' '- value'; do
+  Dn="$TMP/doc-claude-val"; rm -rf "$Dn"; cp -R "$CLAUDE_TARGET" "$Dn"
+  f="$Dn/incident-cleanup/SKILL.md"
+  awk -v v="$badval" 'NR==2{print "extra: " v} {print}' "$f" > "$f.t" && mv "$f.t" "$f"
+  check doctor_fails claude-code "$Dn"
+done
 "$ROOT/doctor.sh" --runtime codex --target "$TMP/doc-codex-base" > "$TMP/doc-ok.txt"
 check grep -q 'Summary: 0 failure' "$TMP/doc-ok.txt"
 check grep -q 'NOT tested here' "$TMP/doc-ok.txt"

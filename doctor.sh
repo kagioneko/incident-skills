@@ -63,9 +63,9 @@ claude_frontmatter_ok() {
       key = $0; sub(/:.*/, "", key)
       if (seen[key]++) bad = 1
       val = $0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/[[:space:]]+$/, "", val)
-      if (val ~ /^[>|][-+0-9]*$/) inblock = 1
+      if (val ~ /^[>|]([1-9][-+]?|[-+][1-9]?)?$/) inblock = 1
       else if (val ~ /^"[^"\\]*"$/ || val ~ /^\047[^\047]*\047$/) ;
-      else if (val ~ /^[A-Za-z0-9_.\/-][^#]*$/ && val !~ /[:]( |$)/) ;
+      else if (val ~ /^[A-Za-z0-9_.\/][^#]*$/ && val !~ /[:]( |$)/) ;
       else if (val != "") bad = 1
       if (key == "disable-model-invocation") { n++; if (val == "true") t++ }
     }
