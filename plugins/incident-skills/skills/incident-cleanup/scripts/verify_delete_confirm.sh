@@ -3,7 +3,7 @@
 # verify_delete_confirm.sh - DELETE-CONFIRM の機械検証
 #
 # 使い方:
-#   verify_delete_confirm.sh --working-copy <DIR> [--proposed <FILE>] < confirm.txt
+#   verify_delete_confirm.sh --working-copy <DIR> --proposed <FILE> < confirm.txt
 #
 #   標準入力から DELETE-CONFIRM ブロックを受け取り、全パスを検証する。
 #   すべて通れば、検証済みパスを1行ずつ標準出力へ書き、exit 0。
@@ -15,9 +15,28 @@
 #   3. 通常ファイル（ディレクトリ・デバイス等を拒否）
 #   4. シンボリックリンクでない
 #   5. realpath 解決後も working-copy 配下
-#   6. working-copy と同一ファイルシステム（bind mount 対策）
+#   6. マウント境界の検査（下記「マウントの検査」）
 #   7. 保護対象に該当しない
-#   8. --proposed 指定時、提示済み一覧に含まれる
+#   8. 提示済み一覧（--proposed、必須）に1行まるごと一致する
+#
+# パスの書き方:
+#   各行はそのままの文字列で扱う（前後の空白を削らない）。
+#   空白で始まる・終わる行、CR（\r）を含む行は、別のファイル名に
+#   読み替えないよう、正規化せずに拒否する。
+#
+# マウントの検査:
+#   - /proc/self/mountinfo を読み、working-copy 自身がマウントポイントで
+#     ある場合と、配下にマウントポイントがある場合を拒否する。
+#     同じファイルシステム内の bind mount はデバイス番号では区別できない
+#     ため、こちらが主な検査になる。
+#   - デバイス番号の比較は、別ファイルシステムへの越境を見つける補助。
+#   - mountinfo を読めない環境では検査できないので、拒否する。
+#
+# 限界（このツールでは防げないこと）:
+#   検証が終わってから実際に削除するまでの間に、別のプロセスが
+#   ディレクトリを差し替えたりマウントしたりすると、検証結果は
+#   意味を失う（TOCTOU）。working-copy への書き込み・マウントを
+#   止めた状態で使い、出力されたパスはすぐに `rm --` で1件ずつ消すこと。
 #
 # なぜ必要か:
 #   これらの規則は SKILL.md に文章で書かれていたが、
@@ -48,6 +67,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$WORKING" ] || { echo "REJECT: --working-copy は必須です" >&2; exit 2; }
+[ -n "$PROPOSED" ] || { echo "REJECT: --proposed は必須です（提示済み一覧との照合を省略できません）" >&2; exit 2; }
+[ -f "$PROPOSED" ] && [ -r "$PROPOSED" ] || { echo "REJECT: 提示済み一覧を読めません: $PROPOSED" >&2; exit 2; }
 [ -d "$WORKING" ] || { echo "REJECT: working-copy が存在しません: $WORKING" >&2; exit 2; }
 
 WORKING_RP="$(realpath -e "$WORKING" 2>/dev/null)" || {
@@ -61,14 +82,58 @@ PROTECTED_PATHS='(/ai_sessions/|/\.claude/|/\.codex/|/\.gemini/|/\.antigravity/)
 
 err() { [ "$QUIET" -eq 1 ] || echo "REJECT: $*" >&2; }
 
+# working-copy 自身、またはその配下にあるマウントポイントを1行ずつ出力する。
+# mountinfo を読めなければ非ゼロを返す（呼び出し側で拒否する）。
+mounts_in_working() {
+    local info=/proc/self/mountinfo line mp
+    [ -r "$info" ] || return 2
+    while IFS= read -r line; do
+        # 5番目の欄がマウントポイント（空白等は \040 のような8進表記）
+        mp="$(printf '%s\n' "$line" | awk '{print $5}')"
+        mp="$(printf '%s' "$mp" | sed 's/\\\([0-7][0-7][0-7]\)/\\0\1/g')"
+        mp="$(printf '%b' "$mp")"
+        case "$mp" in
+            "$WORKING_RP"|"$WORKING_RP"/*) printf '%s\n' "$mp" ;;
+        esac
+    done < "$info"
+    return 0
+}
+
+check_mounts() {
+    local found rc
+    found="$(mounts_in_working)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "REJECT: /proc/self/mountinfo を読めないため、マウント境界を検査できません" >&2
+        return 1
+    fi
+    if [ -n "$found" ]; then
+        {
+            echo "REJECT: working-copy 自身または配下にマウントポイントがあります（bind mount の可能性）:"
+            printf '  %s\n' "$found"
+            echo "  マウントを外すか、通常のディレクトリへ複製した working-copy を使ってください。"
+        } >&2
+        return 1
+    fi
+    return 0
+}
+
+check_mounts || exit 2
+
 # ---- 入力の読み取り ----
 LINES=()
+BADLINE=0
 while IFS= read -r line || [ -n "$line" ]; do
-    # 前後の空白と CR を除去
-    line="${line%$'\r'}"
-    line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    # 前後の空白や CR は削らない（別のファイル名に読み替えないため）。
+    # 曖昧な行は拒否する。空行だけは読み飛ばす。
+    case "$line" in
+        *$'\r'*)
+            err "CR（\\r）を含む行は受け付けません（改行コードを LF にしてください）"; BADLINE=1 ;;
+        [[:space:]]*|*[[:space:]])
+            err "空白で始まる、または空白で終わる行は受け付けません: '$line'"; BADLINE=1 ;;
+    esac
     LINES+=("$line")
 done
+[ "$BADLINE" -eq 0 ] || { err "入力に曖昧な行があるため、バッチ全体を中止します"; exit 1; }
 
 [ "${#LINES[@]}" -ge 2 ] || { err "入力が空、または対象がありません"; exit 1; }
 
@@ -121,7 +186,8 @@ for p in "${TARGETS[@]}"; do
         *) err "working-copy の外を指している: $p -> $rp"; FAIL=1; continue ;;
     esac
 
-    # 6. 同一ファイルシステム（bind mount 対策）
+    # 6. 同一ファイルシステム（別ファイルシステムへの越境を見つける補助。
+    #    同じファイルシステム内の bind mount は check_mounts で拒否する）
     dev="$(stat -c %d "$rp" 2>/dev/null)" || { err "デバイス番号を取得できない: $p"; FAIL=1; continue; }
     if [ "$dev" != "$WORKING_DEV" ]; then
         err "別マウントの実体を指している: $p (dev=$dev, working-copy dev=$WORKING_DEV)"
@@ -137,15 +203,18 @@ for p in "${TARGETS[@]}"; do
         err "保護対象（AIセッションログ配下）: $p"; FAIL=1; continue
     fi
 
-    # 8. 提示済み一覧との照合
-    if [ -n "$PROPOSED" ]; then
-        if ! grep -Fxq "$p" "$PROPOSED" 2>/dev/null; then
-            err "提示した一覧に含まれていない: $p"; FAIL=1; continue
-        fi
+    # 8. 提示済み一覧との照合（1行まるごと一致）
+    if ! grep -Fxq -- "$p" "$PROPOSED" 2>/dev/null; then
+        err "提示した一覧に含まれていない: $p"; FAIL=1; continue
     fi
 
     VERIFIED+=("$rp")
 done
+
+# 検査の間にマウントが増えていないかをもう一度確認する（差し替えを完全には防げない）
+if [ "$FAIL" -eq 0 ]; then
+    check_mounts || FAIL=1
+fi
 
 if [ "$FAIL" -ne 0 ]; then
     [ "$QUIET" -eq 1 ] || {

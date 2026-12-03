@@ -212,7 +212,7 @@ OpenSSH 6.3 以降は通常 `LogLevel INFO` でも成功した公開鍵認証の
 | ✅ P0-2 | 侵害サーバー上の `curl ifconfig.me` はサーバー自身のIP。自分を許可したつもりで自分を遮断する。SSHポートも22固定 | `SSH_CONNECTION` から取得（ただし自動信頼しない）。ポートは `sshd -T` / `ss -tlnp` で確認 |
 | ✅ P0-3 | Plan にポート番号の羅列しかなく、実行内容と一致していなかった（3478/udp が Plan に無いのに許可されていた） | ルールを family/hook/protocol/direction/conntrack 粒度で構造化。実行・ロールバックスクリプト自体のSHA-256も承認対象に |
 | ✅ P0-4 | **AIエージェントの証拠が上書きされていた**（`.claude/settings.json` が `.codex/settings.json` で消える）。来歴も失われる | エージェント別ディレクトリに分離。コピー先が存在したら `gap failed` に記録して中止 |
-| ✅ P0-5 | DELETE-CONFIRM でディレクトリを承認でき、`rm -rf` で保護対象を巻き込めた。bind mount 越えも可能 | 通常ファイル限定。シンボリックリンク拒否、デバイス番号でFS同一性を検証。ディレクトリは別手順（全ファイル個別承認 → 最後に `rmdir`） |
+| ✅ P0-5 | DELETE-CONFIRM でディレクトリを承認でき、`rm -rf` で保護対象を巻き込めた。bind mount 越えも可能 | 通常ファイル限定。シンボリックリンク拒否、デバイス番号で別FSへの越境を検出（補助）。同一FS内の bind mount は 2026-12 に mountinfo 検査を追加して拒否。検証後の差し替え（TOCTOU）は未対策で、書き込み停止が前提。ディレクトリは別手順（全ファイル個別承認 → 最後に `rmdir`） |
 
 ### P1（第3次）
 
